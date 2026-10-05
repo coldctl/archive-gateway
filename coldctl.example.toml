@@ -1,0 +1,21 @@
+storage = "./archive"
+state_dir = "./gateway-state"
+
+[server]
+listen = "127.0.0.1:8080"
+
+[query]
+memory_limit = "512MB"
+threads = 2
+timeout_seconds = 60
+max_result_rows = 1000
+concurrency = 2
+max_export_rows = 1000000
+max_export_bytes = 1073741824
+export_ttl_seconds = 3600
+
+[[users]]
+name = "operator"
+token_env = "COLDCTL_ARCHIVE_TOKEN"
+tenants = ["demo"]
+admin = true

@@ -1,0 +1,90 @@
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    path::{Component, Path, PathBuf},
+};
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StoredObject {
+    pub key: String,
+    pub size: u64,
+    pub modified: String,
+}
+pub trait ArchiveStorage: Send + Sync {
+    fn discover(&self) -> Result<Vec<StoredObject>>;
+    fn resolve(&self, key: &str) -> Result<PathBuf>;
+    fn open(&self, key: &str) -> Result<File> {
+        Ok(File::open(self.resolve(key)?)?)
+    }
+    fn open_registered(&self, object: &StoredObject) -> Result<File> {
+        let file = self.open(&object.key)?;
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.len() == object.size
+                && format!("{:?}", metadata.modified()?) == object.modified,
+            "archive changed; refresh catalog before downloading"
+        );
+        Ok(file)
+    }
+}
+pub struct LocalStorage {
+    root: PathBuf,
+}
+impl LocalStorage {
+    pub fn new(root: &Path) -> Result<Self> {
+        Ok(Self {
+            root: root.canonicalize()?,
+        })
+    }
+}
+impl ArchiveStorage for LocalStorage {
+    fn discover(&self) -> Result<Vec<StoredObject>> {
+        let mut objects = vec![];
+        for item in walkdir::WalkDir::new(&self.root).follow_links(false) {
+            let item = item?;
+            if !item.file_type().is_file() || item.path().extension().is_none_or(|e| e != "parquet")
+            {
+                continue;
+            }
+            let key = item
+                .path()
+                .strip_prefix(&self.root)?
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("non Unicode path"))?
+                .replace('\\', "/");
+            let m = item.metadata()?;
+            objects.push(StoredObject {
+                key,
+                size: m.len(),
+                modified: format!("{:?}", m.modified()?),
+            });
+        }
+        objects.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(objects)
+    }
+    fn resolve(&self, key: &str) -> Result<PathBuf> {
+        let relative = Path::new(key);
+        ensure!(
+            !key.is_empty()
+                && relative
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_))),
+            "invalid archive key"
+        );
+        let mut path = self.root.clone();
+        for part in relative.components() {
+            path.push(part);
+            ensure!(
+                !std::fs::symlink_metadata(&path)?.file_type().is_symlink(),
+                "symlink archives are unsupported"
+            );
+        }
+        let path = path.canonicalize()?;
+        ensure!(
+            path.starts_with(&self.root) && path.is_file(),
+            "archive escaped storage root"
+        );
+        Ok(path)
+    }
+}

@@ -1,0 +1,5 @@
+/target/
+/gateway-state/
+/archive/
+/coldctl.toml
+/.verification/
