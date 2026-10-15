@@ -77,3 +77,43 @@ Linux/macOS builds and live browser interaction were not validated here.
 Backend HTTP behavior and embedded JavaScript syntax were validated. Future
 object-store support, keyset pagination, durable export jobs and metrics are
 outside this completed local-storage V1.
+
+## S3 and Azure gateway integration — 2026-10-13
+
+The gateway regression suite passed 13 tests; both explicitly enabled emulator
+integration tests passed against Moto 5.1.14 and Azurite 3.35.0. Coverage includes
+manifest/key/size validation, namespace binding, mandatory trusted tenant mappings,
+SQL and BSON retrieval, full records, file pruning, all three export formats,
+original downloads, shared staging budgets, response-drop cleanup, same-length
+remote tampering, incomplete uploads and atomic failed refresh.
+
+Local validation used the unchanged gateway Rust sources through an isolated,
+gitignored verification harness linked to the workspace's existing DuckDB 1.4.4
+static library with Parquet/JSON and the static MSVC runtime. A clean native debug
+build exhausted local disk; generated files from that failed build were removed.
+The library and bindings reused by the harness match the pinned native dependency.
+Product Cargo files retain their normal bundled-source build. The new CI workflow
+builds from those files; that clean Linux CI run has not been executed locally.
+Strict release Clippy (`-D warnings`), Rust formatting, YAML parsing and diff checks
+passed. The gateway executable was rebuilt and successfully refreshed a catalog and
+verified SHA-256/Parquet footers for an agent-produced format-2 archive in Moto
+(3 rows, 2 objects). Smoke state is isolated under `.verification/`; no customer
+source database or existing gateway state was changed.
+
+Real AWS/Azure permissions, network, durability and large-archive throughput remain
+outside emulator qualification.
+
+## Cloud identity authentication — 2026-10-14
+
+The normal bundled-source Windows build completed with `CARGO_PROFILE_DEV_DEBUG=0`,
+`CARGO_INCREMENTAL=0` and two build jobs, outside the Windows sandbox. No substitute
+DuckDB harness was used for this run. All 15 standard gateway tests and both Moto/
+Azurite end-to-end tests passed. The cloud-auth tests cover legacy defaults,
+namespace preservation across authentication changes, user-assigned identity
+validation, and rejection of custom endpoints in cloud identity modes.
+
+The agent suite passed 125 tests, strict Clippy, and both storage emulator tests.
+Mock HTTP metadata tests exercised the SDK's EC2 IMDSv2 and Azure managed identity
+credential retrieval and refresh. Real AWS/Azure identity, IAM/RBAC and network
+access still require validation on the customer's VM; emulator results do not
+verify those cloud permissions.

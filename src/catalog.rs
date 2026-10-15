@@ -70,14 +70,16 @@ impl Catalog {
         })
     }
     pub fn bind_storage(&self, root: &Path) -> Result<()> {
-        let root = root.canonicalize()?.to_string_lossy().into_owned();
+        self.bind_identity(&root.canonicalize()?.to_string_lossy())
+    }
+    pub fn bind_identity(&self, root: &str) -> Result<()> {
         let db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("catalog unavailable"))?;
         db.execute(
             "INSERT OR IGNORE INTO catalog_config VALUES ('storage_root',?)",
-            [&root],
+            [root],
         )?;
         let saved: String = db.query_row(
             "SELECT value FROM catalog_config WHERE key='storage_root'",
@@ -114,6 +116,14 @@ impl Catalog {
         Ok(serde_json::from_str(&body)?)
     }
     pub fn refresh(&self, storage: &dyn ArchiveStorage, root: &Path) -> Result<usize> {
+        let layout = root.join("gateway-layout.json");
+        self.refresh_with_layout(storage, layout.exists().then_some(layout.as_path()))
+    }
+    pub fn refresh_with_layout(
+        &self,
+        storage: &dyn ArchiveStorage,
+        layout: Option<&Path>,
+    ) -> Result<usize> {
         let _refresh = self
             .refresh_lock
             .lock()
@@ -137,8 +147,11 @@ impl Catalog {
             .flat_map(|d| d.objects)
             .map(|o| (o.stored.key.clone(), o))
             .collect();
-        let layout = root.join("gateway-layout.json");
-        let mappings: Vec<Mapping> = if layout.exists() {
+        let mappings: Vec<Mapping> = if let Some(layout) = layout {
+            ensure!(
+                std::fs::metadata(layout)?.len() <= 1024 * 1024,
+                "layout file too large"
+            );
             serde_json::from_reader(std::fs::File::open(layout)?)?
         } else {
             vec![]
@@ -149,14 +162,19 @@ impl Catalog {
             let mapping = mappings
                 .iter()
                 .filter(|m| {
-                    stored
-                        .key
-                        .starts_with(&format!("{}/", m.prefix.trim_end_matches('/')))
+                    m.prefix.is_empty()
+                        || stored
+                            .key
+                            .starts_with(&format!("{}/", m.prefix.trim_end_matches('/')))
                 })
                 .max_by_key(|m| m.prefix.len());
             let (tenant, name, source) = if let Some(m) = mapping {
                 (m.tenant.clone(), m.name.clone(), m.source.clone())
             } else {
+                ensure!(
+                    !storage.requires_mapping(),
+                    "remote archive has no trusted tenant mapping"
+                );
                 ensure!(
                     parts.len() >= 3,
                     "archive needs tenant/dataset layout or explicit mapping"
@@ -262,8 +280,18 @@ impl Catalog {
     }
 }
 fn metadata(storage: &dyn ArchiveStorage, stored: StoredObject) -> Result<Object> {
-    let reader = SerializedFileReader::new(storage.open(&stored.key)?)?;
+    let materialized = storage.materialize(&stored)?;
+    let reader = SerializedFileReader::new(std::fs::File::open(&materialized.path)?)?;
     let meta = reader.metadata().file_metadata();
+    ensure!(
+        stored.rows.is_none_or(|rows| rows == meta.num_rows()),
+        "manifest/footer row count mismatch"
+    );
+    let bson = meta.key_value_metadata().is_some_and(|items| {
+        items.iter().any(|item| {
+            item.key == "coldctl.document_encoding" && item.value.as_deref() == Some("bson-hex-v1")
+        })
+    });
     let schema = meta
         .schema_descr()
         .root_schema()
@@ -277,7 +305,11 @@ fn metadata(storage: &dyn ArchiveStorage, stored: StoredObject) -> Result<Object
             } else {
                 "STRUCT".into()
             };
-            let kind = if logical.contains("Timestamp") || converted.contains("TIMESTAMP") {
+            let kind = if bson && f.name() == "_id" {
+                "mongodb_objectid"
+            } else if bson && f.name() == "_coldctl_bson" {
+                "mongodb_bson"
+            } else if logical.contains("Timestamp") || converted.contains("TIMESTAMP") {
                 "timestamp"
             } else if logical.contains("Date") || converted == "DATE" {
                 "date"
@@ -312,6 +344,12 @@ fn metadata(storage: &dyn ArchiveStorage, stored: StoredObject) -> Result<Object
         ),
         "reserved query metadata column in archive"
     );
+    if bson {
+        ensure!(
+            schema.len() == 2 && schema[0].name == "_id" && schema[1].name == "_coldctl_bson",
+            "invalid BSON envelope schema"
+        );
+    }
     let unique = schema
         .iter()
         .map(|c| c.name.to_ascii_lowercase())

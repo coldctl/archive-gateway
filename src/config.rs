@@ -6,10 +6,13 @@ use std::path::{Path, PathBuf};
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub storage: PathBuf,
+    pub remote: Option<crate::remote::RemoteConfig>,
+    pub layout_file: Option<PathBuf>,
     pub state_dir: PathBuf,
     pub server: Server,
     pub query: Query,
     pub users: Vec<User>,
+    pub alerts: crate::monitoring::AlertConfig,
 }
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -62,14 +65,23 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             storage: "archive".into(),
+            remote: None,
+            layout_file: None,
             state_dir: ".coldctl-gateway".into(),
             server: Server::default(),
             query: Query::default(),
             users: vec![],
+            alerts: Default::default(),
         }
     }
 }
 impl Config {
+    pub fn layout(&self) -> Option<PathBuf> {
+        self.layout_file.clone().or_else(|| {
+            let path = self.storage.join("gateway-layout.json");
+            (self.remote.is_none() && path.exists()).then_some(path)
+        })
+    }
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let config = match path {
             Some(p) => toml::from_str(&std::fs::read_to_string(p)?)?,
@@ -78,6 +90,7 @@ impl Config {
         Ok(config)
     }
     pub fn validate(&self) -> Result<()> {
+        self.alerts.validate()?;
         self.server.listen.parse::<std::net::SocketAddr>()?;
         let q = &self.query;
         ensure!(
@@ -113,6 +126,14 @@ impl Config {
                     .contains(&q.memory_limit[split..].to_ascii_uppercase().as_str()),
             "invalid memory limit amount or unit"
         );
+        if let Some(remote) = &self.remote {
+            remote.validate()?;
+            ensure!(
+                self.layout_file.as_ref().is_some_and(|p| p.is_file()),
+                "remote storage requires a trusted local layout_file"
+            );
+            return Ok(());
+        }
         ensure!(self.storage.is_dir(), "storage directory does not exist");
         let root = std::fs::canonicalize(&self.storage)?;
         let mut state = std::path::absolute(&self.state_dir)?;

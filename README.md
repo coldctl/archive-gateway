@@ -1,7 +1,7 @@
 # ColdCTL Archive Gateway
 
 An independent Rust project producing `coldctl-archive`: embedded Axum UI/API,
-bundled DuckDB for direct Parquet queries, and a small bundled SQLite metadata
+bundled DuckDB for Parquet queries from local storage, S3 or Azure Blob, and a small bundled SQLite metadata
 catalog. It has no dependency on the agent's workspace or operational database.
 The architecture and implementation sequence are in [DESIGN.md](DESIGN.md).
 
@@ -30,16 +30,155 @@ Create an export, refresh Downloads until READY, then download. The browser
 receives a 60-second, single-use ticket and streams the file through its download
 manager; large downloads are not buffered by frontend JavaScript.
 
+The embedded UI has a searchable dataset catalog, a responsive explorer, and
+checkbox column selection shared by previews and exports. Filters are combined
+with AND; list and range values use JSON arrays. Ctrl/Cmd+Enter runs a preview.
+Schema details are collapsible, and original files render on demand in pages
+of 50 to keep large archives responsive. Locking the session cancels outstanding
+browser requests and clears displayed archive data. The UI uses no external
+scripts, fonts, or frontend framework.
+
+For browser regression checks, install Playwright in your development tooling
+and run `node scripts/ui-test.cjs` with Chrome installed. `NODE_PATH` can point
+to an existing shared Playwright installation. The check uses fixture API
+responses and writes desktop/mobile screenshots into `.verification/`; it does
+not connect to an archive or measure backend query performance.
+
 The Windows build script uses four build workers by default and statically
 links the MSVC runtime. Pass `-Jobs 2` on a machine with limited build memory.
 On Linux, build with `cargo build --release --locked --all-targets`; the same
 CLI is available without the Windows `.exe` suffix.
 
 The CLI also provides `catalog list`, `verify`, and `version`. `verify` validates
-Parquet footers, not cryptographic checksums or every encoded page.
+Parquet footers for local archives. Remote objects are also checked against their
+manifest SHA-256 and length; this does not authenticate the manifest itself.
 `--storage`, `--state-dir`, `--config` are global options; `serve --listen` can
 override the TOML listen address. Relative paths resolve from the working
 directory. Catalog refresh is explicit and administrator-only in the UI/API.
+
+## Customer-owned S3 and Azure Blob
+
+Choose one local root or remote namespace per gateway process. Local configuration
+continues to work unchanged. For remote storage, start with
+`coldctl.s3.example.toml` or `coldctl.azure.example.toml`. Configure the same
+bucket/container and prefix as the agent destination, plus a separate gateway
+state directory. The gateway remains independent of the agent database and can
+run on a different customer VM. These are read-only adapters: the gateway never
+uploads, overwrites or deletes archive objects.
+
+S3 defaults to access/secret environment references, with an optional session-token
+reference. Set `role_auth = true` in `[remote.provider]` for EC2 instance-role
+credentials (IMDSv2), or AWS web identity using `AWS_WEB_IDENTITY_TOKEN_FILE` and
+`AWS_ROLE_ARN`. Azure defaults to an account-key environment reference; set
+`managed_identity = true` for Azure VM identity, optionally with
+`managed_identity_client_id = "<user-assigned-client-UUID>"`. Cloud identity
+credentials refresh automatically; static key environment variables are ignored
+in these modes. Key reference fields may be omitted to use the standard names.
+Custom endpoints and HTTP are rejected for cloud identity modes. These modes do
+not use local AWS profiles, AWS SSO, ECS task credentials, Azure CLI login, App
+Service identity endpoints, or sovereign-cloud endpoint overrides. Azure SAS is
+not exposed. Use a read/list-only role for the gateway. See the agent's
+`CLOUD_AUTH.md` for permissions and an end-to-end checklist.
+
+Key values are resolved on storage access, never saved to TOML/catalog or sent to
+DuckDB/browser. HTTP remains restricted to explicit loopback emulators using
+static environment credentials. Never put credentials or SAS tokens in endpoints.
+
+The gateway discovers completed agent manifests (formats 2–4) under the configured
+prefix. Unfinished uploads and unlisted Parquet objects are ignored. Unsupported,
+malformed or inconsistent manifests fail refresh atomically, preserving the old
+catalog. Every object used for new metadata, queries, record retrieval, exports or
+original downloads is read completely and compared with its manifest SHA-256 and
+length before it can be used. Footer row counts must also agree with the manifest.
+Manifest checksums establish consistency, not signed provenance: a storage writer
+could replace both manifest and data. Protect the namespace and local gateway state.
+An unchanged catalog may reuse metadata; subsequent data access still rechecks bytes.
+
+`layout_file` is a trusted **local** JSON file and is required for remote storage.
+Keys are relative to the configured remote prefix. Map each job UUID to a tenant
+and dataset, or use an empty prefix to assign the entire configured namespace:
+
+```json
+[
+  {"prefix":"","tenant":"demo","name":"audit_events","source":"PostgreSQL / public.audit_events"}
+]
+```
+
+Use that broad mapping only when the namespace belongs to one tenant/dataset.
+More specific job mappings win. Missing mappings fail refresh. Archive contents
+cannot assign tenant grants or redirect the gateway to another endpoint. Keep the
+mapping file writable only by the gateway administrator. Schema drift still requires
+separate dataset mappings. For several source tables under a shared sink prefix,
+map their job UUIDs explicitly; tenant access remains enforced by the existing API.
+
+```powershell
+$env:COLDCTL_ARCHIVE_TOKEN = '<at-least-32-byte-gateway-token>'
+# Also set the storage credentials referenced in your chosen TOML file.
+coldctl-archive --config coldctl.s3.toml config check
+coldctl-archive --config coldctl.s3.toml catalog refresh
+coldctl-archive --config coldctl.s3.toml serve
+```
+
+Replace the config path with your Azure configuration for Azure. The same browser
+UI, search/filter/record endpoints, all three export formats and single-use original
+archive download tickets work with either provider. `config check` validates storage
+syntax offline; `catalog refresh` checks access and data. Changing the configured
+namespace requires a separate state directory so old catalog rows cannot cross roots.
+`--storage` cannot override a remote configuration.
+
+### Temporary storage and limits
+
+DuckDB receives verified local temporary paths, never remote URLs or credentials.
+File-level pruning occurs before downloads, but each selected object is downloaded
+in full; this version does not offer HTTP range queries or a persistent remote cache.
+Large broad searches can therefore incur significant I/O and transfer cost. Narrow
+filters or provision the staging budget to fit all selected files.
+
+Defaults are 128 MiB per object, 2 GiB total live remote staging per process,
+8 MiB per manifest, 10,000 manifests and 100,000 objects. Downloads reserve the same
+shared staging budget as queries; concurrent work fails safely when it is exhausted.
+Temporary files remain owned until their query/export or response stream ends,
+then are removed. Original download streams retain a worker slot until completion
+or disconnect. No full-bucket mirror is created. Failed reads remove their partial
+files. The budget covers remote input files, not existing DuckDB/export disk limits.
+Keep enough free disk for all three and protect the state directory with OS access
+controls; verified downloads still contain customer data. A crash can leave an old
+`remote-*` directory: remove it only after confirming its owning process is stopped.
+Do not share one gateway state directory between processes.
+
+Each remote request and discovery pass has a bounded timeout (default 120 seconds)
+and bounded SDK retries. Query input preparation also has a time budget and stops
+between downloads when exhausted. A timed-out query can leave its blocking worker finishing
+a current remote read; it retains its worker slot and staging reservation until exit.
+The emulator tests do not establish production cloud IAM, network, retention or
+large-archive performance. Those require real-cloud qualification.
+
+### Local sink integration tests
+
+Reuse the agent's existing Moto (`127.0.0.1:19000`) and Azurite
+(`127.0.0.1:11000`) containers and their `coldctl-test` bucket/container. If neither
+is running, initialize the fixtures from this repository:
+
+```powershell
+docker compose -f scripts/compose.sinks.yml up -d
+docker compose -f scripts/compose.sinks.yml exec -T s3 python -c "import boto3; boto3.client('s3',endpoint_url='http://localhost:5000',region_name='us-east-1',aws_access_key_id='coldctl_fixture',aws_secret_access_key='coldctl_fixture_only').create_bucket(Bucket='coldctl-test')"
+python scripts/init-azurite.py
+```
+
+Do not start another container on occupied ports. The fixtures use public test keys:
+
+```powershell
+$env:AWS_ACCESS_KEY_ID = 'coldctl_fixture'
+$env:AWS_SECRET_ACCESS_KEY = 'coldctl_fixture_only'
+$env:COLDCTL_TEST_S3_ENDPOINT = 'http://127.0.0.1:19000'
+$env:AZURE_STORAGE_ACCOUNT_KEY = 'Y29sZGN0bC1henVyaXRlLWZpeHR1cmUta2V5LW9ubHk='
+$env:COLDCTL_TEST_AZURE_ENDPOINT = 'http://127.0.0.1:11000/coldctltest'
+cargo test --locked --lib gateway_end_to_end -- --ignored
+```
+
+The tests upload isolated synthetic fixtures, exercise the authorized API, then
+intentionally corrupt a fixture to verify rejection. They do not modify customer
+source databases. GitHub CI runs the same emulator tests with pinned images.
 
 ## Archive layout and provenance
 
@@ -128,18 +267,26 @@ best-effort, not hard OS isolation. Export disk checks poll every 100ms and can
 temporarily overshoot; use a filesystem quota if a hard disk ceiling is needed.
 Row counts do not bound the size of a single wide/nested record.
 
-Jobs are ephemeral, capped at 64, and expire after completion. They do not
-survive a restart. Temporary files normally clean up on expiry/failure; an
-abrupt process/host termination can leave files in the state directory. No
-automatic startup deletion of arbitrary existing files is performed. Downloads
-are limited by job capacity; no range/resume protocol is implemented in V1.
+Export jobs are persisted in `exports.sqlite`, capped at 64 unexpired jobs. Completed
+artifacts live under `state_dir/exports/UUID/` and survive restart until the configured
+TTL expires. Startup verifies their checksum and length. Interrupted PREPARING jobs
+become INTERRUPTED and require explicit resubmission; filters are not persisted or
+silently replayed. Missing/corrupt READY files become FAILED. Downloads still require
+the owner and current tenant grants. Short-lived download tickets are intentionally
+invalidated by restart; request a new ticket for a retained READY job.
+
+Only known files in recorded export directories are cleaned up. Unexpected files or
+links block cleanup instead of triggering recursive deletion. A per-state-directory
+lock prevents two servers from recovering the same jobs concurrently. Stop the gateway
+before backing up catalog.sqlite, exports.sqlite and the exports directory together.
+Downloads remain bounded extracts with no range/resume protocol.
 
 Audit events store user, tenant, dataset, operation, fingerprint and result
 counts in `catalog.sqlite`. Structured tracing reports selected files, durations,
 rows and failures without returned records. Set `RUST_LOG=info` to see these.
 V1 provides a bounded first page, not deep pagination or a total matching count.
-Remote object stores, dataset-level grant overrides, keyset pagination, durable
-export queues, and a metrics endpoint are future work.
+S3/Azure storage, durable export recovery and authenticated metrics are implemented.
+Dataset-level grant overrides and keyset pagination remain future work.
 
 ## Validation and benchmarks
 
@@ -170,3 +317,51 @@ CPU and peak working set as well as query profiles. `scripts/smoke-test.ps1`
 checks the running executable against the generated 1M-row archive, including
 authentication, footer pruning, record retrieval, exports, single-use tickets,
 and a SHA-256 comparison of an original download.
+
+### MongoDB archive envelopes
+
+Agent format-4 Parquet files marked `coldctl.document_encoding=bson-hex-v1`
+are exposed with their original `_id` and `_coldctl_bson` hex columns. Search
+records additionally include `document: {encoding: "bson-hex-v1", extended_json: ...}`.
+MongoDB record-detail responses use `{data, document}`; relational record-detail
+responses keep their existing shape. Canonical Extended JSON retains BSON type
+information, but original BSON hex is authoritative for exact restoration.
+
+Filter MongoDB datasets by canonical lowercase ObjectId `_id`. Nested document
+filters and raw-payload predicates are unsupported. An `_id`-only projection
+omits the document preview; projections including the payload must include `_id`.
+Exports retain the raw envelope columns. Existing authentication and tenant access
+rules apply to these datasets and to their BSON previews.
+
+
+## Operational monitoring
+
+Administrator bearer credentials protect `GET /metrics` (Prometheus text) and
+`GET /api/admin/monitoring/failures` (latest 100 durable incident transitions).
+The gateway keeps HTTP outcome counters, active failures and an alert delivery
+outbox in `state_dir/monitoring.sqlite`, independently of its in-memory exports.
+Failures are aggregated by operation; the next successful operation resolves that
+incident. Query execution rejections include validation/resource/storage failures.
+Streaming errors after headers are not included in response outcome counters.
+
+Optional generic JSON alert hooks use environment references:
+
+```toml
+[alerts]
+webhook_url_env = "COLDCTL_ALERT_URL"
+webhook_token_env = "COLDCTL_ALERT_TOKEN"
+```
+
+URLs require HTTPS; `allow_loopback_http = true` permits numeric loopback test
+receivers. Only 2xx acknowledges delivery. Redirects are disabled. Retries start at
+30 seconds and cap at one hour; pending deliveries survive restart. Deduplicate
+by the `Idempotency-Key` header/event UUID. Recovery follows firing for each
+incident. Payloads contain service/event UUIDs, component, operation kind, entity
+ID, state and Unix timestamp; they exclude raw errors, filter values and credentials.
+Changing the receiver redirects pending deliveries to the new configured URL.
+The dispatcher runs during `serve`; CLI catalog refresh also records transitions.
+
+Delivered/disabled history expires after 30 days; pending alerts and active
+incidents remain. Stop the gateway before backing up the monitoring SQLite
+sidecar. Protect local disk capacity and use external process/scrape alerts for
+service outages. Provider-specific alert formats require a receiver adapter.

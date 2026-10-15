@@ -1,0 +1,35 @@
+name: Gateway
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: 1.88.0
+      CARGO_BUILD_JOBS: 2
+      AWS_ACCESS_KEY_ID: coldctl_fixture
+      AWS_SECRET_ACCESS_KEY: coldctl_fixture_only
+      COLDCTL_TEST_S3_ENDPOINT: http://127.0.0.1:19000
+      AZURE_STORAGE_ACCOUNT_KEY: Y29sZGN0bC1henVyaXRlLWZpeHR1cmUta2V5LW9ubHk=
+      COLDCTL_TEST_AZURE_ENDPOINT: http://127.0.0.1:11000/coldctltest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.88.0 --profile minimal --component rustfmt,clippy
+      - run: docker compose -f scripts/compose.sinks.yml up -d
+      - shell: bash
+        run: |
+          for attempt in {1..30}; do
+            if docker compose -f scripts/compose.sinks.yml exec -T s3 python -c "import boto3; boto3.client('s3',endpoint_url='http://localhost:5000',region_name='us-east-1',aws_access_key_id='coldctl_fixture',aws_secret_access_key='coldctl_fixture_only').create_bucket(Bucket='coldctl-test')"; then break; fi
+            sleep 1
+          done
+          python3 scripts/init-azurite.py
+      - run: cargo fmt --all --check
+      - run: cargo test --locked --all-targets
+      - run: cargo test --locked --lib gateway_end_to_end -- --ignored
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - if: always()
+        run: docker compose -f scripts/compose.sinks.yml down

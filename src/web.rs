@@ -1,3 +1,5 @@
+#[path = "export_store.rs"]
+mod export_store;
 use crate::{
     auth::{Auth, Principal},
     catalog::{Catalog, Dataset},
@@ -24,11 +26,14 @@ use std::{
 
 pub struct App {
     pub config: Config,
+    pub monitor: crate::monitoring::Monitor,
+    pub monitor_ok: std::sync::atomic::AtomicBool,
     pub storage: Arc<dyn ArchiveStorage>,
     pub catalog: Arc<Catalog>,
     pub auth: Auth,
     pub workers: Arc<tokio::sync::Semaphore>,
     jobs: Mutex<HashMap<String, Job>>,
+    exports: export_store::Store,
     tickets: Mutex<HashMap<String, (Instant, Principal, DownloadTarget)>>,
 }
 #[derive(Clone, Deserialize)]
@@ -42,7 +47,7 @@ enum DownloadTarget {
         object_id: String,
     },
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Job {
     id: String,
     owner: String,
@@ -50,13 +55,13 @@ struct Job {
     format: String,
     status: String,
     row_limit: usize,
-    #[serde(skip)]
-    created: Option<Instant>,
+    created: i64,
+    bytes: Option<u64>,
+    sha256: Option<String>,
     #[serde(skip)]
     file: Option<Arc<ExportArtifact>>,
 }
 struct ExportArtifact {
-    _directory: tempfile::TempDir,
     path: std::path::PathBuf,
 }
 #[derive(Deserialize)]
@@ -67,10 +72,16 @@ struct Export {
     #[serde(default)]
     search: Search,
 }
+#[derive(Clone)]
+struct QueryRejected;
 struct ApiError(StatusCode, &'static str);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(serde_json::json!({"error":self.1}))).into_response()
+        let mut response = (self.0, Json(serde_json::json!({"error":self.1}))).into_response();
+        if self.1 == "invalid request, resource limit reached, or archive unavailable" {
+            response.extensions_mut().insert(QueryRejected);
+        }
+        response
     }
 }
 type Api<T> = std::result::Result<T, ApiError>;
@@ -116,6 +127,8 @@ async fn authenticate(State(app): State<Arc<App>>, request: Request, next: Next)
 }
 pub fn router(app: Arc<App>) -> Router {
     let api = Router::new()
+        .route("/metrics", get(metrics))
+        .route("/api/admin/monitoring/failures", get(monitoring_failures))
         .route("/api/datasets", get(datasets))
         .route("/api/datasets/{id}", get(details))
         .route("/api/datasets/{id}/schema", get(schema))
@@ -135,7 +148,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/download/{ticket}", get(use_ticket))
         .route("/", get(|| async { Html(include_str!("ui.html")) }))
         .route("/health", get(|| async { Json(serde_json::json!({"status":"healthy"})) }))
-        .route("/ready", get(ready)).with_state(app)
+        .route("/ready", get(ready)).layer(middleware::from_fn_with_state(app.clone(), observe_request)).with_state(app)
         .layer(middleware::from_fn(|req: Request, next: Next| async move {
             let mut r = next.run(req).await;
             r.headers_mut().insert("x-content-type-options", "nosniff".parse().unwrap());
@@ -150,6 +163,12 @@ pub async fn serve(
     catalog: Arc<Catalog>,
 ) -> Result<()> {
     let auth = Auth::new(&config.users)?;
+    let monitor = crate::monitoring::Monitor::open(
+        &config.state_dir.join("monitoring.sqlite"),
+        "gateway",
+        config.alerts.clone(),
+    )?;
+    monitor.alerts.check()?;
     let startup_query = config.query.clone();
     let startup_dir = config.state_dir.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
@@ -163,14 +182,51 @@ pub async fn serve(
     .await??;
     let address = config.server.listen.clone();
     let workers = Arc::new(tokio::sync::Semaphore::new(config.query.concurrency));
+    let lock_path = config.state_dir.join("gateway.lock");
+    crate::monitoring::validate_path(&lock_path)?;
+    let _state_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    fs2::FileExt::try_lock_exclusive(&_state_lock)
+        .map_err(|_| anyhow::anyhow!("gateway already running for this state directory"))?;
+    let exports = export_store::Store::open(&config.state_dir)?;
+    let recovered_jobs = exports.recover(config.query.export_ttl_seconds)?;
+    if recovered_jobs
+        .values()
+        .any(|j| matches!(j.status.as_str(), "INTERRUPTED" | "FAILED"))
+    {
+        monitor.observe("export", "service", true)?;
+    }
     let app = Arc::new(App {
+        monitor,
+        monitor_ok: std::sync::atomic::AtomicBool::new(true),
         config,
         storage,
         catalog,
         auth,
         workers,
-        jobs: Mutex::new(HashMap::new()),
+        jobs: Mutex::new(recovered_jobs),
+        exports,
         tickets: Mutex::new(HashMap::new()),
+    });
+    let alerts = Arc::downgrade(&app);
+    tokio::spawn(async move {
+        loop {
+            let Some(app) = alerts.upgrade() else {
+                break;
+            };
+            let ok = app.monitor.deliver_one().await.is_ok() && app.monitor.prune().is_ok();
+            app.monitor_ok
+                .store(ok, std::sync::atomic::Ordering::Relaxed);
+            if !ok {
+                tracing::error!("monitoring persistence unavailable");
+            }
+            drop(app);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     });
     let clean = Arc::downgrade(&app);
     tokio::spawn(async move {
@@ -182,9 +238,9 @@ pub async fn serve(
             if let Ok(mut jobs) = app.jobs.lock() {
                 jobs.retain(|_, j| {
                     j.status == "PREPARING"
-                        || j.created.is_some_and(|t| {
-                            t.elapsed().as_secs() < app.config.query.export_ttl_seconds
-                        })
+                        || (crate::monitoring::now().saturating_sub(j.created)
+                            < app.config.query.export_ttl_seconds as i64
+                            || app.exports.remove(j).is_err())
                 });
             }
         }
@@ -391,7 +447,13 @@ async fn record(
     app.catalog
         .audit(&p.name, &d, "RECORD_VIEW", &result.fingerprint, 1)
         .map_err(internal)?;
-    Ok(Json(record.data))
+    if let Some(document) = record.document {
+        Ok(Json(
+            serde_json::json!({"data": record.data, "document": document}),
+        ))
+    } else {
+        Ok(Json(record.data))
+    }
 }
 async fn refresh(
     State(app): State<Arc<App>>,
@@ -409,7 +471,7 @@ async fn refresh(
     let count = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         copy.catalog
-            .refresh(copy.storage.as_ref(), &copy.config.storage)
+            .refresh_with_layout(copy.storage.as_ref(), copy.config.layout().as_deref())
     })
     .await
     .map_err(|e| internal(e.into()))?
@@ -420,6 +482,14 @@ async fn jobs(
     State(app): State<Arc<App>>,
     Extension(p): Extension<Principal>,
 ) -> Api<Json<Vec<Job>>> {
+    let allowed: std::collections::HashSet<String> = app
+        .catalog
+        .datasets()
+        .map_err(internal)?
+        .into_iter()
+        .filter(|d| p.allows(&d.tenant))
+        .map(|d| d.id)
+        .collect();
     Ok(Json(
         app.jobs
             .lock()
@@ -427,9 +497,9 @@ async fn jobs(
             .values()
             .filter(|j| {
                 j.owner == p.name
-                    && j.created.is_some_and(|t| {
-                        t.elapsed().as_secs() < app.config.query.export_ttl_seconds
-                    })
+                    && allowed.contains(&j.dataset_id)
+                    && crate::monitoring::now().saturating_sub(j.created)
+                        < app.config.query.export_ttl_seconds as i64
             })
             .cloned()
             .collect(),
@@ -444,9 +514,8 @@ async fn get_job(app: &App, p: &Principal, id: &str) -> Api<Job> {
         .cloned()
         .ok_or(ApiError(StatusCode::NOT_FOUND, "export not found"))?;
     if job.owner != p.name
-        || job
-            .created
-            .is_none_or(|t| t.elapsed().as_secs() >= app.config.query.export_ttl_seconds)
+        || crate::monitoring::now().saturating_sub(job.created)
+            >= app.config.query.export_ttl_seconds as i64
     {
         return Err(ApiError(StatusCode::NOT_FOUND, "export not found"));
     }
@@ -482,7 +551,7 @@ async fn create_export(
     let planned = d.clone();
     let search = request.search.clone();
     let limit = app.config.query.max_export_rows;
-    let plan = tokio::task::spawn_blocking(move || -> Result<query::Plan> {
+    let (plan, permit) = tokio::task::spawn_blocking(move || -> Result<_> {
         let mut plan = query::plan(&planned, &search, storage.as_ref(), limit, None)?;
         if plan.files.is_empty() {
             let mut empty = planned;
@@ -498,7 +567,7 @@ async fn create_export(
                 None,
             )?;
         }
-        Ok(plan)
+        Ok((plan, permit))
     })
     .await
     .map_err(|e| internal(e.into()))?
@@ -510,7 +579,9 @@ async fn create_export(
         format: request.format,
         status: "PREPARING".into(),
         row_limit: app.config.query.max_export_rows,
-        created: Some(Instant::now()),
+        created: crate::monitoring::now(),
+        bytes: None,
+        sha256: None,
         file: None,
     };
     app.catalog
@@ -527,6 +598,7 @@ async fn create_export(
                 "export queue full",
             ));
         }
+        app.exports.save(&job).map_err(internal)?;
         jobs.insert(job.id.clone(), job.clone());
     }
     let copy = app.clone();
@@ -535,14 +607,19 @@ async fn create_export(
         let format = background_job.format.clone();
         let dir = copy.config.state_dir.clone();
         let max_bytes = copy.config.query.max_export_bytes;
+        let export_store = copy.exports.clone();
+        let export_job = background_job.clone();
         let start = Instant::now();
         let result = query::execute_with_permit(
             copy.config.query.clone(),
             dir.clone(),
             permit,
-            move |c| -> Result<Arc<ExportArtifact>> {
-                let directory = tempfile::Builder::new().prefix("export-").tempdir_in(dir)?;
-                let file = directory.path().join(format!("data.{format}"));
+            move |connection| -> Result<Arc<ExportArtifact>> {
+                let _materialized = plan._materialized;
+                let c = connection;
+                let directory = export_store.directory(&export_job.id)?;
+                std::fs::create_dir(&directory)?;
+                let file = directory.join("data.partial");
                 let target = file
                     .to_str()
                     .ok_or_else(|| anyhow::anyhow!("non Unicode export path"))?
@@ -593,18 +670,31 @@ async fn create_export(
                     std::fs::metadata(&file)?.len() <= max_bytes,
                     "export disk budget exceeded"
                 );
-                Ok(Arc::new(ExportArtifact {
-                    _directory: directory,
-                    path: file,
-                }))
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&file)?
+                    .sync_all()?;
+                let final_path = export_store.path(&export_job)?;
+                ensure!(!final_path.exists(), "export publication collision");
+                std::fs::rename(&file, &final_path)?;
+                export_store::sync_dir(&directory)?;
+                export_store::sync_dir(directory.parent().unwrap())?;
+                Ok(Arc::new(ExportArtifact { path: final_path }))
             },
         )
         .await;
         match result {
-            Ok(file) => {
-                background_job.status = "READY".into();
-                background_job.file = Some(file);
-            }
+            Ok(file) => match export_store::fingerprint(&file.path) {
+                Ok((bytes, hash)) => {
+                    background_job.bytes = Some(bytes);
+                    background_job.sha256 = Some(hash);
+                    background_job.status = "READY".into();
+                    background_job.file = Some(file);
+                }
+                Err(_) => {
+                    background_job.status = "FAILED".into();
+                }
+            },
             Err(_e) => {
                 #[cfg(test)]
                 eprintln!("test export error: {_e:#}");
@@ -612,7 +702,24 @@ async fn create_export(
                 background_job.status = "FAILED".into();
             }
         }
-        background_job.created = Some(Instant::now());
+        if copy
+            .monitor
+            .observe("export", "service", background_job.status == "FAILED")
+            .is_err()
+        {
+            copy.monitor_ok
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            tracing::error!("export monitoring persistence unavailable");
+        }
+        background_job.created = crate::monitoring::now();
+        if background_job.status != "READY" {
+            let _ = copy.exports.cleanup(&background_job);
+        }
+        if copy.exports.save(&background_job).is_err() {
+            tracing::error!("export completion could not be persisted");
+            background_job.status = "FAILED".into();
+            background_job.file = None;
+        }
         tracing::info!(duration_ms = start.elapsed().as_millis(),status = %background_job.status,"export completed");
         if let Ok(mut jobs) = copy.jobs.lock() {
             jobs.insert(background_job.id.clone(), background_job);
@@ -621,8 +728,23 @@ async fn create_export(
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 async fn stream(file: tokio::fs::File, name: String, mime: &'static str) -> Api<Response> {
+    stream_owned(file, name, mime, None).await
+}
+async fn stream_owned(
+    file: tokio::fs::File,
+    name: String,
+    mime: &'static str,
+    owned: Option<(
+        crate::storage::Materialized,
+        tokio::sync::OwnedSemaphorePermit,
+    )>,
+) -> Api<Response> {
     let size = file.metadata().await.map_err(|e| internal(e.into()))?.len();
-    let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
+    use futures_util::StreamExt;
+    let body = Body::from_stream(tokio_util::io::ReaderStream::new(file).map(move |chunk| {
+        let _keep_alive = &owned;
+        chunk
+    }));
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, mime.parse().unwrap());
     headers.insert(header::CONTENT_LENGTH, size.to_string().parse().unwrap());
@@ -673,14 +795,43 @@ async fn archive_download(
         .iter()
         .find(|o| o.id == object)
         .ok_or(ApiError(StatusCode::NOT_FOUND, "archive not found"))?;
-    let file = app.storage.open_registered(&obj.stored).map_err(bad)?;
+    let storage = app.storage.clone();
+    let stored = obj.stored.clone();
+    let permit = app
+        .workers
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "workers busy"))?;
+    let (materialized, permit) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let materialized = storage.materialize(&stored)?;
+        Ok((materialized, permit))
+    })
+    .await
+    .map_err(|e| internal(e.into()))?
+    .map_err(bad)?;
+    let file = tokio::fs::File::open(&materialized.path)
+        .await
+        .map_err(|e| internal(e.into()))?;
+    if !app.storage.requires_mapping() {
+        let metadata = file.metadata().await.map_err(|e| internal(e.into()))?;
+        if metadata.len() != obj.stored.size
+            || format!("{:?}", metadata.modified().map_err(|e| internal(e.into()))?)
+                != obj.stored.modified
+        {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "archive changed; refresh catalog",
+            ));
+        }
+    }
     app.catalog
         .audit(&p.name, &d, "ARCHIVE_DOWNLOADED", &object, 0)
         .map_err(internal)?;
-    stream(
-        tokio::fs::File::from_std(file),
+    stream_owned(
+        file,
         format!("archive-{object}.parquet"),
         "application/vnd.apache.parquet",
+        Some((materialized, permit)),
     )
     .await
 }
@@ -688,3 +839,74 @@ async fn archive_download(
 #[cfg(test)]
 #[path = "web_tests.rs"]
 mod tests;
+
+async fn metrics(State(app): State<Arc<App>>, Extension(p): Extension<Principal>) -> Response {
+    if !p.admin {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match app.monitor.metrics() {
+        Ok(text) => ([(header::CONTENT_TYPE,"text/plain; version=0.0.4; charset=utf-8")], format!("# TYPE coldctl_gateway_monitor_up gauge\ncoldctl_gateway_monitor_up {}\n# TYPE coldctl_gateway_workers_available gauge\ncoldctl_gateway_workers_available {}\n{}", i32::from(app.monitor_ok.load(std::sync::atomic::Ordering::Relaxed)),app.workers.available_permits(),text)).into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response()
+    }
+}
+async fn monitoring_failures(
+    State(app): State<Arc<App>>,
+    Extension(p): Extension<Principal>,
+) -> Api<Json<serde_json::Value>> {
+    if !p.admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, "administrator required"));
+    }
+    app.monitor.history().map(Json).map_err(internal)
+}
+async fn observe_request(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    let route = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|p| p.as_str())
+        .unwrap_or("");
+    let kind = match route {
+        "/api/admin/catalog/refresh" => "refresh",
+        "/api/datasets/{id}/search" => "search",
+        "/api/datasets/{id}/records/{object}/{row}" => "record",
+        "/api/datasets/{id}/archives/{object}/download"
+        | "/api/exports/{id}/download"
+        | "/download/{ticket}" => "download",
+        "/ready" => "ready",
+        _ => "api",
+    };
+    let excluded = matches!(
+        route,
+        "/metrics" | "/api/admin/monitoring/failures" | "/health" | "/"
+    );
+    let response = next.run(req).await;
+    if !excluded {
+        let status = response.status();
+        let rejected_operation = response.extensions().get::<QueryRejected>().is_some();
+        let monitor = app.monitor.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<()> {
+            monitor.count(if status.is_server_error() {
+                "http_server_error"
+            } else if status.is_client_error() {
+                "http_client_error"
+            } else {
+                "http_success"
+            })?;
+            // Query execution rejections include resource/validation/storage failures. Authentication and malformed HTTP input are metrics only.
+            if status.is_server_error() || status.is_success() || rejected_operation {
+                monitor.observe(
+                    kind,
+                    "service",
+                    status.is_server_error() || rejected_operation,
+                )?;
+            }
+            Ok(())
+        })
+        .await;
+        if !matches!(result, Ok(Ok(()))) {
+            app.monitor_ok
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            tracing::error!("request monitoring persistence unavailable");
+        }
+    }
+    response
+}

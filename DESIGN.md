@@ -7,9 +7,10 @@ binary; it does not migrate the agent's state or modify archive files.
 1. Modules: config, storage, catalog, query, auth, web, plus a small CLI.
 2. DuckDB is bundled in the executable. It queries only catalog-selected local
    files; the catalog uses bundled SQLite, consistent with the agent.
-3. ArchiveStorage owns discovery and canonical path validation. LocalStorage
-   rejects symlinks. Future remote stores need range reads and trusted URI
-   resolution, not user-provided URLs.
+3. ArchiveStorage owns discovery and verified materialization. LocalStorage
+   rejects symlinks. S3/Azure adapters discover completed agent manifests, validate
+   relative keys and stream whole objects to private temporary files with SHA-256
+   checks. DuckDB never receives remote URLs or cloud credentials.
 4. SQLite stores dataset identifiers, tenant, name, schema, objects, size,
    modification fingerprints, rows, partition values, column statistics and
    audit events. Refresh atomically replaces a snapshot and reuses metadata for
@@ -34,8 +35,8 @@ binary; it does not migrate the agent's state or modify archive files.
    database server or frontend runtime is required.
 10. Sequence: local discovery/catalog, authorized schema/search, bounded record
     view, asynchronous exports, streamed downloads, adversarial integration
-    tests and generated-data benchmark. Remote stores and stable keyset cursors
-    follow measured local performance, outside V1.
+    tests and generated-data benchmark. Remote S3/Azure integration is now available;
+    HTTP range reads, persistent caching and stable keyset cursors remain future work.
 
 DuckDB threading reference:
 https://duckdb.org/docs/current/clients/rust/connecting
@@ -48,3 +49,16 @@ V1 discovery defaults to tenant/dataset/**/*.parquet. A root-level
 `gateway-layout.json` can map path prefixes to tenant/name/source, including
 the existing agent's job-oriented layout. Source provenance is unknown unless
 explicitly supplied. Missing statistics mean unknown, never an invented range.
+
+Remote storage uses one explicitly configured bucket/container and prefix per process.
+Catalog identity is bound to that namespace, excluding rotatable credential references.
+A trusted local layout file assigns tenant/dataset identity; manifest plan fields never
+control access grants or storage destinations. Manifest formats 2, 3 and 4 support SQL
+and BSON envelope archives. Supplied manifests establish content consistency, not
+cryptographically authenticated provenance.
+
+Materialized objects own temporary-file and global byte-budget leases. Query plans
+retain them through DuckDB execution; original-download response streams retain them
+and their worker permits through completion/disconnect. The same request paths serve
+local and remote files. Failed downloads never publish a usable local path. Default
+remote limits and emulator operation are documented in README.md.

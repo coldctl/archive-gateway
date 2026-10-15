@@ -36,6 +36,9 @@ pub struct Record {
     pub object_id: String,
     pub row: u64,
     pub data: serde_json::Value,
+    /// Typed BSON preview. The original bytes remain in data._coldctl_bson.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document: Option<serde_json::Value>,
 }
 #[derive(Serialize)]
 pub struct Results {
@@ -45,6 +48,8 @@ pub struct Results {
     pub fingerprint: String,
 }
 pub struct Plan {
+    pub bson: bool,
+    pub _materialized: Vec<crate::storage::Materialized>,
     pub sql: String,
     pub values: Vec<Value>,
     pub files: Vec<(String, String)>,
@@ -69,6 +74,14 @@ pub fn plan(
     } else {
         request.columns.clone()
     };
+    let bson = d.schema.iter().any(|c| c.kind == "mongodb_bson");
+    if bson {
+        ensure!(
+            columns.iter().any(|c| c == "_id"),
+            "BSON projections must include _id"
+        );
+    }
+    let bson = bson && columns.iter().any(|c| c == "_coldctl_bson");
     for c in &columns {
         ensure!(d.schema.iter().any(|s| s.name == *c), "unknown column");
     }
@@ -98,6 +111,9 @@ pub fn plan(
         let null_op = count == 0;
         let allowed = match column.kind.as_str() {
             "number" | "timestamp" | "date" => {
+                ["=", "!=", ">", ">=", "<", "<=", "BETWEEN", "IN"].contains(&op.as_str())
+            }
+            "mongodb_objectid" => {
                 ["=", "!=", ">", ">=", "<", "<=", "BETWEEN", "IN"].contains(&op.as_str())
             }
             "text" => ["=", "!=", "IN", "CONTAINS", "STARTS WITH"].contains(&op.as_str()),
@@ -133,6 +149,14 @@ pub fn plan(
                         .as_str()
                         .ok_or_else(|| anyhow::anyhow!("text value required"))?;
                     ensure!(s.len() <= 4096, "filter value too long");
+                    if column.kind == "mongodb_objectid" {
+                        ensure!(
+                            s.len() == 24
+                                && s.bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                            "canonical ObjectId required"
+                        );
+                    }
                     if column.kind == "timestamp" {
                         ensure!(
                             timestamp(s).is_some_and(|n| n.rem_euclid(1000) == 0),
@@ -163,20 +187,37 @@ pub fn plan(
         });
     }
     let mut files = vec![];
-    for o in &d.objects {
-        if record.is_some_and(|(key, _)| key != o.id) {
-            continue;
-        }
-        if request.filters.iter().any(|f| excluded(o, f)) {
-            continue;
-        }
-        let path = storage.resolve(&o.stored.key)?;
-        let metadata = std::fs::metadata(&path)?;
+    let mut materialized = vec![];
+    let selected: Vec<_> = d
+        .objects
+        .iter()
+        .filter(|o| {
+            record.is_none_or(|(key, _)| key == o.id)
+                && !request.filters.iter().any(|f| excluded(o, f))
+        })
+        .collect();
+    let bytes = selected
+        .iter()
+        .try_fold(0u64, |sum, o| sum.checked_add(o.stored.size))
+        .ok_or_else(|| anyhow::anyhow!("selected archive size overflow"))?;
+    storage.check_selection(bytes)?;
+    let started = std::time::Instant::now();
+    for o in selected {
         ensure!(
-            metadata.len() == o.stored.size
-                && format!("{:?}", metadata.modified()?) == o.stored.modified,
-            "archive changed; refresh catalog before querying"
+            storage
+                .preparation_timeout()
+                .is_none_or(|limit| started.elapsed() < limit),
+            "remote query preparation timed out"
         );
+        let item = storage.materialize(&o.stored)?;
+        ensure!(
+            storage
+                .preparation_timeout()
+                .is_none_or(|limit| started.elapsed() < limit),
+            "remote query preparation timed out"
+        );
+        let path = item.path.clone();
+        materialized.push(item);
         files.push((
             path.to_str()
                 .ok_or_else(|| anyhow::anyhow!("non Unicode archive path"))?
@@ -187,6 +228,8 @@ pub fn plan(
     if files.is_empty() && record.is_none() {
         // A typed empty relation avoids accessing even one irrelevant file.
         return Ok(Plan {
+            bson,
+            _materialized: materialized,
             sql: String::new(),
             values: vec![],
             files,
@@ -216,6 +259,8 @@ pub fn plan(
         vec!["?"; files.len()].join(",")
     );
     Ok(Plan {
+        bson,
+        _materialized: materialized,
         sql,
         values,
         files,
@@ -314,7 +359,10 @@ pub async fn execute_with_permit<T: Send + 'static>(
         .map_err(|_| anyhow::anyhow!("query timed out"))?
         .map_err(|_| anyhow::anyhow!("query worker failed"))?
 }
-pub fn search(c: Connection, p: Plan, limit: usize) -> Result<Results> {
+pub fn search(connection: Connection, p: Plan, limit: usize) -> Result<Results> {
+    // Close DuckDB's file handles before removing owned inputs, including on error.
+    let _materialized = p._materialized;
+    let c = connection;
     if p.files.is_empty() {
         return Ok(Results {
             records: vec![],
@@ -347,6 +395,11 @@ pub fn search(c: Connection, p: Plan, limit: usize) -> Result<Results> {
         records.push(Record {
             object_id,
             row: row_number,
+            document: if p.bson {
+                Some(crate::bson_envelope::preview(&data)?)
+            } else {
+                None
+            },
             data,
         });
     }

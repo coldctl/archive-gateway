@@ -1,0 +1,36 @@
+state_dir = "./gateway-s3-state"
+layout_file = "./gateway-layout.json"
+
+[remote]
+prefix = "coldctl"
+
+[remote.provider]
+kind = "s3"
+# On EC2, enable automatic IAM role credentials (no static keys required):
+# role_auth = true
+
+bucket = "customer-archive"
+region = "us-east-1"
+access_key_env = "AWS_ACCESS_KEY_ID"
+secret_key_env = "AWS_SECRET_ACCESS_KEY"
+# session_token_env = "AWS_SESSION_TOKEN"
+# Local Moto only:
+# endpoint = "http://127.0.0.1:19000"
+# allow_http = true
+
+[remote.limits]
+max_object_bytes = 134217728
+max_staging_bytes = 2147483648
+max_manifest_bytes = 8388608
+max_manifests = 10000
+max_objects = 100000
+timeout_seconds = 120
+
+[server]
+listen = "127.0.0.1:8080"
+
+[[users]]
+name = "operator"
+token_env = "COLDCTL_ARCHIVE_TOKEN"
+tenants = ["demo"]
+admin = true

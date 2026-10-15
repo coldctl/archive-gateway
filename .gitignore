@@ -3,3 +3,9 @@
 /archive/
 /coldctl.toml
 /.verification/
+
+/gateway-s3-state/
+/gateway-azure-state/
+/coldctl.s3.toml
+/coldctl.azure.toml
+/gateway-layout.json

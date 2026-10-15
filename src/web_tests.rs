@@ -5,6 +5,177 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const TOKEN: &str = "test-token-with-at-least-32-characters";
+#[tokio::test]
+async fn monitoring_is_admin_only_and_failure_history_survives_reopening() {
+    let mut f = fixture();
+    for route in ["/metrics", "/api/admin/monitoring/failures"] {
+        assert_eq!(
+            call(&f, "GET", route, None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(&f, "GET", route, None, Some(TOKEN)).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let app = Arc::get_mut(&mut f.app).unwrap();
+    app.auth = Auth::testing(
+        TOKEN,
+        Principal {
+            name: "admin".into(),
+            tenants: vec!["demo".into()],
+            admin: true,
+        },
+    );
+    // A failed query remains visible after the export/request memory has gone away.
+    let uri = format!("/api/datasets/{}/search", f.d.id);
+    let failed = call(
+        &f,
+        "POST",
+        &uri,
+        Some(json!({"columns":["missing-column"]})),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(failed.0, StatusCode::BAD_REQUEST);
+    let history = call(
+        &f,
+        "GET",
+        "/api/admin/monitoring/failures",
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(history.0, StatusCode::OK);
+    assert!(
+        history.1["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "search" && e["state"] == "firing")
+    );
+    assert!(!history.1.to_string().contains("missing-column"));
+    let reopened = crate::monitoring::Monitor::open(
+        &f.app.config.state_dir.join("monitoring.sqlite"),
+        "gateway",
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(reopened.history().unwrap(), history.1);
+    let response = router(f.app.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 100_000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("coldctl_monitor_active_failures 1"));
+    assert!(!body.contains(&f.d.id));
+    assert_eq!(
+        call(&f, "POST", &uri, Some(json!({})), Some(TOKEN)).await.0,
+        StatusCode::OK
+    );
+    assert!(
+        f.app
+            .monitor
+            .metrics()
+            .unwrap()
+            .contains("coldctl_monitor_active_failures 0")
+    );
+}
+#[tokio::test]
+async fn mongodb_envelope_search_and_projection() {
+    let f = fixture();
+    let id = bson::oid::ObjectId::from_bytes([255; 12]);
+    let bytes =
+        bson::to_vec(&bson::doc! {"_id": id, "wide": i64::MAX, "nullable": bson::Bson::Null})
+            .unwrap();
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let path = f.app.config.storage.join("demo/mongo/part.parquet");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    duckdb::Connection::open_in_memory().unwrap().execute_batch(&format!(
+        "COPY (SELECT '{}' AS _id, '{}' AS _coldctl_bson) TO '{}' (FORMAT PARQUET, KV_METADATA {{'coldctl.document_encoding':'bson-hex-v1'}})", id.to_hex(), hex, path.to_string_lossy().replace('\'', "''")
+    )).unwrap();
+    f.app
+        .catalog
+        .refresh(f.app.storage.as_ref(), &f.app.config.storage)
+        .unwrap();
+    let d = f
+        .app
+        .catalog
+        .datasets()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.name == "mongo")
+        .unwrap();
+    let uri = format!("/api/datasets/{}/search", d.id);
+    assert_eq!(
+        call(&f, "POST", &uri, Some(json!({})), None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, result) = call(
+        &f,
+        "POST",
+        &uri,
+        Some(json!({"filters":[{"column":"_id","op":"=","values":[id.to_hex()]}]})),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let r = &result["records"][0];
+    assert_eq!(r["data"]["_coldctl_bson"], hex);
+    assert_eq!(
+        r["document"]["extended_json"]["wide"]["$numberLong"],
+        i64::MAX.to_string()
+    );
+    assert!(
+        r["document"]["extended_json"]
+            .get("nullable")
+            .unwrap()
+            .is_null()
+    );
+    assert!(r["document"]["extended_json"].get("missing").is_none());
+    let detail_uri = format!(
+        "/api/datasets/{}/records/{}/{}",
+        d.id,
+        r["object_id"].as_str().unwrap(),
+        r["row"]
+    );
+    let (status, detail) = call(&f, "GET", &detail_uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["document"], r["document"]);
+    assert_eq!(detail["data"], r["data"]);
+    let (status, projected) = call(
+        &f,
+        "POST",
+        &uri,
+        Some(json!({"columns":["_id"]})),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(projected["records"][0].get("document").is_none());
+    for body in [
+        json!({"filters":[{"column":"_id","op":"=","values":["invalid"]}]}),
+        json!({"filters":[{"column":"_coldctl_bson","op":"=","values":[hex]}]}),
+    ] {
+        assert_eq!(
+            call(&f, "POST", &uri, Some(body), Some(TOKEN)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+}
 struct Fixture {
     _dir: tempfile::TempDir,
     app: Arc<App>,
@@ -40,6 +211,14 @@ fn fixture() -> Fixture {
     };
     config.validate().unwrap();
     let app = Arc::new(App {
+        monitor: crate::monitoring::Monitor::open(
+            &config.state_dir.join("monitoring.sqlite"),
+            "gateway",
+            Default::default(),
+        )
+        .unwrap(),
+        monitor_ok: std::sync::atomic::AtomicBool::new(true),
+        exports: export_store::Store::open(&config.state_dir).unwrap(),
         config,
         storage,
         catalog,
@@ -241,6 +420,14 @@ async fn exports_all_formats_and_single_use_download_ticket() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(ready, "export did not complete");
+        // Replace the memory cache from disk, as a process restart does.
+        let recovered = f
+            .app
+            .exports
+            .recover(f.app.config.query.export_ttl_seconds)
+            .unwrap();
+        assert_eq!(recovered[id].status, "READY");
+        *f.app.jobs.lock().unwrap() = recovered;
         let (_, ticket) = call(
             &f,
             "POST",
@@ -418,4 +605,305 @@ async fn native_query_timeout_releases_worker() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("timed-out native worker did not release capacity");
+}
+
+#[tokio::test]
+#[ignore = "requires local Moto and fixture AWS credentials"]
+async fn s3_gateway_end_to_end() {
+    remote_gateway(false).await;
+}
+#[tokio::test]
+#[ignore = "requires local Azurite and fixture Azure credentials"]
+async fn azure_gateway_end_to_end() {
+    remote_gateway(true).await;
+}
+async fn remote_gateway(azure: bool) {
+    use crate::{
+        remote::{
+            RemoteStorage,
+            tests::{config, put},
+        },
+        storage::ArchiveStorage,
+    };
+    use sha2::{Digest, Sha256};
+    let mut f = fixture();
+    let config = config(azure);
+    let layout = f._dir.path().join("remote-layout.json");
+    let mut mappings = vec![];
+    for dataset in f.app.catalog.datasets().unwrap() {
+        let job = uuid::Uuid::new_v4().to_string();
+        let mut objects = vec![];
+        for (index, object) in dataset.objects.iter().enumerate() {
+            let bytes = std::fs::read(f.app.storage.resolve(&object.stored.key).unwrap()).unwrap();
+            let key = format!("{job}/batch-{index}.parquet");
+            objects.push(json!({"object":{"key":key, "bytes":bytes.len(), "sha256":format!("{:x}", Sha256::digest(&bytes))}, "rows":object.rows}));
+            put(&config, &key, bytes).await;
+        }
+        put(&config, &format!("{job}/manifest.json"), serde_json::to_vec(&json!({"format_version":3,"job_id":job,"rows":dataset.record_count,"objects":objects})).unwrap()).await;
+        mappings.push(
+            json!({"prefix":job,"tenant":dataset.tenant,"name":dataset.name,"source":"fixture"}),
+        );
+    }
+    let mongo_id = bson::oid::ObjectId::from_bytes([42; 12]);
+    let document = bson::to_vec(&bson::doc! {"_id":mongo_id,"wide":i64::MAX}).unwrap();
+    let hex: String = document.iter().map(|b| format!("{b:02x}")).collect();
+    let parquet = f._dir.path().join("mongo.parquet");
+    duckdb::Connection::open_in_memory().unwrap().execute_batch(&format!(
+        "COPY (SELECT '{}' AS _id, '{}' AS _coldctl_bson) TO '{}' (FORMAT PARQUET, KV_METADATA {{'coldctl.document_encoding':'bson-hex-v1'}})", mongo_id.to_hex(), hex, parquet.to_string_lossy().replace('\'',"''")
+    )).unwrap();
+    let bytes = std::fs::read(parquet).unwrap();
+    let job = uuid::Uuid::new_v4().to_string();
+    let key = format!("{job}/part.parquet");
+    put(&config, &key, bytes.clone()).await;
+    put(&config,&format!("{job}/manifest.json"),serde_json::to_vec(&json!({"format_version":4,"job_id":job,"rows":1,"objects":[{"object":{"key":key,"bytes":bytes.len(),"sha256":format!("{:x}",Sha256::digest(&bytes))},"rows":1}]})).unwrap()).await;
+    mappings.push(json!({"prefix":job,"tenant":"demo","name":"mongo","source":"MongoDB"}));
+    // In-progress uploads must never appear in the catalog.
+    put(
+        &config,
+        &format!("{}/unfinished.parquet", uuid::Uuid::new_v4()),
+        b"unfinished".to_vec(),
+    )
+    .await;
+    std::fs::write(&layout, serde_json::to_vec(&mappings).unwrap()).unwrap();
+    let state = f._dir.path().join("remote-state");
+    let storage = Arc::new(RemoteStorage::new(config.clone(), &state).unwrap());
+    let catalog = Arc::new(Catalog::open(&state.join("catalog.sqlite")).unwrap());
+    catalog.bind_identity(&config.identity().unwrap()).unwrap();
+    let mut other = config.clone();
+    other.prefix.push_str("-other");
+    assert!(catalog.bind_identity(&other.identity().unwrap()).is_err());
+    assert!(catalog.refresh_with_layout(storage.as_ref(), None).is_err());
+    assert_eq!(
+        catalog
+            .refresh_with_layout(storage.as_ref(), Some(&layout))
+            .unwrap(),
+        3
+    );
+    f.d = catalog
+        .datasets()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.tenant == "demo" && d.name == "events")
+        .unwrap();
+    let app = Arc::get_mut(&mut f.app).unwrap();
+    app.storage = storage.clone();
+    app.catalog = catalog;
+    app.config.remote = Some(config.clone());
+    app.config.state_dir = state.clone();
+    app.config.layout_file = Some(layout.clone());
+    app.config.validate().unwrap();
+    let uri = format!("/api/datasets/{}/search", f.d.id);
+    assert_eq!(
+        call(&f, "POST", &uri, Some(json!({})), None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (_, list) = call(&f, "GET", "/api/datasets", None, Some(TOKEN)).await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    let hidden = f
+        .app
+        .catalog
+        .datasets()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.tenant == "other")
+        .unwrap();
+    assert_eq!(
+        call(
+            &f,
+            "POST",
+            &format!("/api/datasets/{}/search", hidden.id),
+            Some(json!({})),
+            Some(TOKEN)
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, result) = call(
+        &f,
+        "POST",
+        &uri,
+        Some(json!({"filters":[{"column":"id","op":"=","values":[2]}]})),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["records"][0]["data"]["id"], 2);
+    assert_eq!(result["files_selected"], 1);
+    assert_eq!(storage.staged_bytes(), 0);
+    let record = &result["records"][0];
+    let detail = format!(
+        "/api/datasets/{}/records/{}/{}",
+        f.d.id,
+        record["object_id"].as_str().unwrap(),
+        record["row"]
+    );
+    assert_eq!(
+        call(&f, "GET", &detail, None, Some(TOKEN)).await.0,
+        StatusCode::OK
+    );
+    for format in ["csv", "jsonl", "parquet"] {
+        let (status, job) = call(&f,"POST","/api/exports",Some(json!({"dataset_id":f.d.id,"format":format,"search":{"columns":["id"],"filters":[{"column":"id","op":"=","values":[2]}]}})),Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id = job["id"].as_str().unwrap();
+        let mut ready = false;
+        for _ in 0..400 {
+            let (_, j) = call(&f, "GET", &format!("/api/exports/{id}"), None, Some(TOKEN)).await;
+            assert_ne!(j["status"], "FAILED");
+            if j["status"] == "READY" {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(ready);
+        let response = router(f.app.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/exports/{id}/download"))
+                    .header("authorization", format!("Bearer {TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(!bytes.is_empty());
+    }
+    let mongo = f
+        .app
+        .catalog
+        .datasets()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.name == "mongo")
+        .unwrap();
+    let (status, result) = call(
+        &f,
+        "POST",
+        &format!("/api/datasets/{}/search", mongo.id),
+        Some(json!({"filters":[{"column":"_id","op":"=","values":[mongo_id.to_hex()]}]})),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["records"][0]["data"]["_coldctl_bson"], hex);
+    assert_eq!(
+        result["records"][0]["document"]["extended_json"]["wide"]["$numberLong"],
+        i64::MAX.to_string()
+    );
+    let object = &f.d.objects[0];
+    let download = format!("/api/datasets/{}/archives/{}/download", f.d.id, object.id);
+    let response = router(f.app.clone())
+        .oneshot(
+            Request::builder()
+                .uri(&download)
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        object.stored.sha256.as_ref().unwrap().as_str()
+    );
+    assert_eq!(storage.staged_bytes(), 0);
+    // A disconnected download must drop its temporary-file and worker leases.
+    let response = router(f.app.clone())
+        .oneshot(
+            Request::builder()
+                .uri(&download)
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(storage.staged_bytes() > 0);
+    drop(response);
+    assert_eq!(storage.staged_bytes(), 0);
+    assert_eq!(f.app.workers.available_permits(), 2);
+    // Verify stale catalog receipts detect a same-length out-of-band replacement.
+    put(
+        &config,
+        &object.stored.key,
+        vec![0; object.stored.size as usize],
+    )
+    .await;
+    assert!(storage.materialize(&object.stored).is_err());
+    assert_eq!(
+        call(&f, "GET", &download, None, Some(TOKEN)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    // Failed refresh is atomic; malformed manifests do not wipe the catalog.
+    let job = uuid::Uuid::new_v4();
+    put(
+        &config,
+        &format!("{job}/manifest.json"),
+        b"invalid".to_vec(),
+    )
+    .await;
+    assert!(
+        f.app
+            .catalog
+            .refresh_with_layout(storage.as_ref(), Some(&layout))
+            .is_err()
+    );
+    assert_eq!(f.app.catalog.datasets().unwrap().len(), 3);
+    let remaining = walkdir::WalkDir::new(&state)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("object-"))
+        .count();
+    assert_eq!(
+        remaining, 0,
+        "download and query staging should be cleaned up"
+    );
+}
+
+#[test]
+fn interrupted_exports_are_visible_and_only_owned_files_are_cleaned() {
+    let f = fixture();
+    let mut job = Job {
+        id: uuid::Uuid::new_v4().to_string(),
+        owner: "tester".into(),
+        dataset_id: f.d.id.clone(),
+        format: "csv".into(),
+        status: "PREPARING".into(),
+        row_limit: 100,
+        created: crate::monitoring::now(),
+        bytes: None,
+        sha256: None,
+        file: None,
+    };
+    f.app.exports.save(&job).unwrap();
+    let dir = f.app.exports.directory(&job.id).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("data.partial"), "incomplete").unwrap();
+    let recovered = f.app.exports.recover(3600).unwrap();
+    assert_eq!(recovered[&job.id].status, "INTERRUPTED");
+    assert!(!dir.exists());
+    job.status = "READY".into();
+    job.bytes = Some(4);
+    job.sha256 = Some("wrong".into());
+    f.app.exports.save(&job).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("data.csv"), "data").unwrap();
+    assert_eq!(
+        f.app.exports.recover(3600).unwrap()[&job.id].status,
+        "FAILED"
+    );
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("operator-note.txt"), "keep").unwrap();
+    assert!(f.app.exports.cleanup(&job).is_err());
+    assert!(dir.join("operator-note.txt").exists());
 }

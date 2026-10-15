@@ -1,0 +1,35 @@
+state_dir = "./gateway-azure-state"
+layout_file = "./gateway-layout.json"
+
+[remote]
+prefix = "coldctl"
+
+[remote.provider]
+kind = "azure"
+# On an Azure VM, enable automatic managed identity credentials:
+# managed_identity = true
+# managed_identity_client_id = "00000000-0000-0000-0000-000000000001"
+
+account = "customeraccount"
+container = "archives"
+account_key_env = "AZURE_STORAGE_ACCOUNT_KEY"
+# Local Azurite only (also set account = "coldctltest", container = "coldctl-test"):
+# endpoint = "http://127.0.0.1:11000/coldctltest"
+# allow_http = true
+
+[remote.limits]
+max_object_bytes = 134217728
+max_staging_bytes = 2147483648
+max_manifest_bytes = 8388608
+max_manifests = 10000
+max_objects = 100000
+timeout_seconds = 120
+
+[server]
+listen = "127.0.0.1:8080"
+
+[[users]]
+name = "operator"
+token_env = "COLDCTL_ARCHIVE_TOKEN"
+tenants = ["demo"]
+admin = true

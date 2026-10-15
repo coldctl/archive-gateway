@@ -10,8 +10,44 @@ pub struct StoredObject {
     pub key: String,
     pub size: u64,
     pub modified: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<i64>,
+}
+/// Owns any temporary file and its disk-budget reservation until the query or
+/// response stream finishes. Local files have no temporary-file lease.
+pub struct Materialized {
+    pub path: PathBuf,
+    pub(crate) _temporary: Option<tempfile::NamedTempFile>,
+    pub(crate) _lease: Option<crate::remote::Lease>,
 }
 pub trait ArchiveStorage: Send + Sync {
+    fn check_selection(&self, _bytes: u64) -> Result<()> {
+        Ok(())
+    }
+    fn preparation_timeout(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    fn requires_mapping(&self) -> bool {
+        false
+    }
+    fn materialize(&self, object: &StoredObject) -> Result<Materialized> {
+        let path = self.resolve(&object.key)?;
+        let metadata = std::fs::metadata(&path)?;
+        ensure!(
+            metadata.len() == object.size
+                && format!("{:?}", metadata.modified()?) == object.modified,
+            "archive changed; refresh catalog before reading"
+        );
+        Ok(Materialized {
+            path,
+            _temporary: None,
+            _lease: None,
+        })
+    }
+
     fn discover(&self) -> Result<Vec<StoredObject>>;
     fn resolve(&self, key: &str) -> Result<PathBuf>;
     fn open(&self, key: &str) -> Result<File> {
@@ -58,6 +94,8 @@ impl ArchiveStorage for LocalStorage {
                 key,
                 size: m.len(),
                 modified: format!("{:?}", m.modified()?),
+                sha256: None,
+                rows: None,
             });
         }
         objects.sort_by(|a, b| a.key.cmp(&b.key));

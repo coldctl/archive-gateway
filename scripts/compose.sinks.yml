@@ -1,0 +1,12 @@
+services:
+  s3:
+    image: motoserver/moto:5.1.14@sha256:800719627036dc38dc699e9f314f624f2c98ac3d8bb754db078cb2698f08ee77
+    ports:
+      - "127.0.0.1:19000:5000"
+  azure:
+    image: mcr.microsoft.com/azure-storage/azurite:3.35.0@sha256:647c63a91102a9d8e8000aab803436e1fc85fbb285e7ce830a82ee5d6661cf37
+    command: azurite-blob --blobHost 0.0.0.0 --skipApiVersionCheck
+    environment:
+      AZURITE_ACCOUNTS: coldctltest:Y29sZGN0bC1henVyaXRlLWZpeHR1cmUta2V5LW9ubHk=
+    ports:
+      - "127.0.0.1:11000:10000"
