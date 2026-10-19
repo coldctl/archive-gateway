@@ -1,0 +1,24 @@
+state_dir = "gateway-gcs-state"
+layout_file = "gateway-layout.json"
+
+[remote]
+prefix = "coldctl"
+
+[remote.provider]
+kind = "gcs"
+bucket = "customer-archive"
+# Optional variable containing an absolute ADC JSON file path.
+# Omit to use GOOGLE_APPLICATION_CREDENTIALS, local gcloud ADC, or attached identity.
+# credentials_env = "COLDCTL_GCS_CREDENTIALS"
+
+[remote.limits]
+download_concurrency = 4
+
+[server]
+listen = "127.0.0.1:8090"
+
+[[users]]
+name = "operator"
+token_env = "COLDCTL_GATEWAY_TOKEN"
+tenants = ["customer"]
+admin = true

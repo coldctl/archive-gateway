@@ -414,3 +414,34 @@ Delivered/disabled history expires after 30 days; pending alerts and active
 incidents remain. Stop the gateway before backing up the monitoring SQLite
 sidecar. Protect local disk capacity and use external process/scrape alerts for
 service outages. Provider-specific alert formats require a receiver adapter.
+
+
+## Google Cloud Storage
+
+Use `coldctl.gcs.example.toml`, set the bucket and outer `[remote]` prefix to the
+agent destination namespace, and supply a trusted local tenant layout as for S3/Azure.
+The Gateway consumes the same completed manifests, verifies selected objects, and
+supports search, pagination, exports and resumable export downloads. The read-only
+Gateway needs object get/list permissions (for example, bucket-scoped
+`roles/storage.objectViewer` with a separate identity).
+
+`credentials_env` optionally names a variable holding an **absolute ADC JSON file
+path**, not raw JSON. Otherwise the adapter checks `GOOGLE_APPLICATION_CREDENTIALS`,
+local gcloud ADC and attached instance identity. The pinned SDK supports service-account
+and authorized-user files, but not external-account workload identity federation.
+Explicitly missing credentials fail without falling back. Credential references are
+excluded from catalog namespace identity. Restart after changing credential files;
+SDK access-token refresh is automatic.
+
+For local tests only, set provider `endpoint = "http://127.0.0.1:14443"` and
+`allow_http = true`, and omit `credentials_env`. This anonymous mode rejects
+non-loopback endpoints. Use the agent's `scripts/compose.gcs.yml` and `coldctl-test`
+bucket, then run:
+
+```powershell
+$env:COLDCTL_TEST_GCS_ENDPOINT = 'http://127.0.0.1:14443'
+cargo test --locked --lib gcs_gateway_end_to_end -- --ignored
+```
+
+Emulator validation does not qualify real GCP IAM, identity, retention or production
+throughput. See [Google authentication](https://cloud.google.com/storage/docs/authentication).

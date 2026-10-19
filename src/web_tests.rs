@@ -827,24 +827,35 @@ async fn native_query_timeout_releases_worker() {
 #[tokio::test]
 #[ignore = "requires local Moto and fixture AWS credentials"]
 async fn s3_gateway_end_to_end() {
-    remote_gateway(false).await;
+    remote_gateway(crate::remote::tests::config(false)).await;
 }
 #[tokio::test]
 #[ignore = "requires local Azurite and fixture Azure credentials"]
 async fn azure_gateway_end_to_end() {
-    remote_gateway(true).await;
+    remote_gateway(crate::remote::tests::config(true)).await;
 }
-async fn remote_gateway(azure: bool) {
+#[tokio::test]
+#[ignore = "requires loopback GCS emulator with coldctl-test bucket"]
+async fn gcs_gateway_end_to_end() {
+    let config = crate::remote::RemoteConfig {
+        provider: crate::remote::Provider::Gcs(crate::gcs::GcsConfig {
+            bucket: "coldctl-test".into(),
+            credentials_env: None,
+            endpoint: Some(std::env::var("COLDCTL_TEST_GCS_ENDPOINT").unwrap()),
+            allow_http: true,
+        }),
+        prefix: format!("gateway-tests/{}", uuid::Uuid::new_v4()),
+        limits: crate::remote::Limits::default(),
+    };
+    remote_gateway(config).await;
+}
+async fn remote_gateway(config: crate::remote::RemoteConfig) {
     use crate::{
-        remote::{
-            RemoteStorage,
-            tests::{config, put},
-        },
+        remote::{RemoteStorage, tests::put},
         storage::ArchiveStorage,
     };
     use sha2::{Digest, Sha256};
     let mut f = fixture();
-    let config = config(azure);
     let layout = f._dir.path().join("remote-layout.json");
     let mut mappings = vec![];
     for dataset in f.app.catalog.datasets().unwrap() {
@@ -910,6 +921,22 @@ async fn remote_gateway(azure: bool) {
     app.config.layout_file = Some(layout.clone());
     app.config.validate().unwrap();
     let uri = format!("/api/datasets/{}/search", f.d.id);
+    // Exercise stable page continuation against remote materialization too.
+    let (_, first_page) = call(&f, "POST", &uri, Some(json!({"limit":1})), Some(TOKEN)).await;
+    assert_eq!(first_page["truncated"], true);
+    let (_, second_page) = call(
+        &f,
+        "POST",
+        &uri,
+        Some(json!({"limit":1,"cursor":first_page["next_cursor"]})),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(second_page["truncated"], false);
+    assert_ne!(
+        first_page["records"][0]["data"]["id"],
+        second_page["records"][0]["data"]["id"]
+    );
     assert_eq!(
         call(&f, "POST", &uri, Some(json!({})), None).await.0,
         StatusCode::UNAUTHORIZED

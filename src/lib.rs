@@ -7,6 +7,7 @@ pub mod web;
 
 mod bson_envelope;
 
+pub mod gcs;
 pub mod remote;
 
 pub mod monitoring;

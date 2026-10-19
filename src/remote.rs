@@ -28,6 +28,7 @@ pub struct RemoteConfig {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Provider {
+    Gcs(crate::gcs::GcsConfig),
     S3 {
         bucket: String,
         region: String,
@@ -158,6 +159,7 @@ impl RemoteConfig {
             "invalid remote storage limits"
         );
         match &self.provider {
+            Provider::Gcs(config) => config.validate()?,
             Provider::S3 {
                 bucket,
                 region,
@@ -235,6 +237,7 @@ impl RemoteConfig {
         let mut provider = serde_json::to_value(&self.provider)?;
         let fields = provider.as_object_mut().unwrap();
         for name in [
+            "credentials_env",
             "access_key_env",
             "secret_key_env",
             "session_token_env",
@@ -275,6 +278,7 @@ impl RemoteConfig {
             ..Default::default()
         };
         match &self.provider {
+            Provider::Gcs(config) => Ok(Box::new(config.build(self.limits.timeout_seconds)?)),
             Provider::S3 {
                 bucket,
                 region,
@@ -1081,6 +1085,7 @@ pub(crate) mod tests {
         for text in [
             include_str!("../coldctl.s3.example.toml"),
             include_str!("../coldctl.azure.example.toml"),
+            include_str!("../coldctl.gcs.example.toml"),
         ] {
             let config: crate::config::Config = toml::from_str(text).unwrap();
             let remote = config.remote.unwrap();
@@ -1101,6 +1106,23 @@ pub(crate) mod tests {
         assert!(store.reserve(3).is_err());
         drop(lease);
         assert!(store.reserve(10).is_ok());
+    }
+    #[test]
+    fn gcs_namespace_binds_bucket_and_prefix_but_not_credential_references() {
+        let mut config: RemoteConfig = serde_json::from_value(serde_json::json!({
+            "prefix":"archives", "provider":{"kind":"gcs","bucket":"coldctl-test","credentials_env":"FIRST_GCS_CREDENTIALS"}
+        })).unwrap();
+        config.validate().unwrap();
+        let original = config.identity().unwrap();
+        assert!(!original.contains("FIRST_GCS_CREDENTIALS"));
+        if let Provider::Gcs(c) = &mut config.provider {
+            c.credentials_env = Some("ROTATED_GCS_CREDENTIALS".into());
+        }
+        assert_eq!(config.identity().unwrap(), original);
+        if let Provider::Gcs(c) = &mut config.provider {
+            c.bucket = "different-bucket".into();
+        }
+        assert_ne!(config.identity().unwrap(), original);
     }
 }
 

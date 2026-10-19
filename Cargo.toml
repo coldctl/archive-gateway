@@ -9,7 +9,7 @@ license = "Apache-2.0"
 fs2 = "0.4"
 reqwest = { version = "0.12", features = ["json"] }
 anyhow = "1"
-object_store = { version = "=0.12.5", default-features = false, features = ["aws", "azure"] }
+object_store = { version = "=0.12.5", default-features = false, features = ["aws", "azure", "gcp"] }
 futures-util = "0.3"
 url = "2"
 bson = "2.15"

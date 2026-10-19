@@ -9,3 +9,6 @@
 /coldctl.s3.toml
 /coldctl.azure.toml
 /gateway-layout.json
+
+/gateway-gcs-state/
+/coldctl.gcs.toml
