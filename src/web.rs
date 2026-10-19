@@ -58,6 +58,14 @@ struct Job {
     created: i64,
     bytes: Option<u64>,
     sha256: Option<String>,
+    #[serde(default)]
+    rows: Option<u64>,
+    #[serde(default)]
+    truncated: Option<bool>,
+    #[serde(default)]
+    next_cursor: Option<String>,
+    #[serde(default)]
+    snapshot: Option<String>,
     #[serde(skip)]
     file: Option<Arc<ExportArtifact>>,
 }
@@ -93,6 +101,12 @@ fn internal(e: anyhow::Error) -> ApiError {
     )
 }
 fn bad(_e: anyhow::Error) -> ApiError {
+    if _e.is::<query::CursorRejected>() {
+        return ApiError(
+            StatusCode::CONFLICT,
+            "invalid or stale cursor; restart retrieval with the original filters",
+        );
+    }
     #[cfg(test)]
     eprintln!("test query error: {_e:#}");
     tracing::warn!("query rejected (details omitted to protect filter values)");
@@ -293,7 +307,11 @@ async fn download_ticket(
         serde_json::json!({"url":format!("/download/{ticket}"),"expires_in_seconds":60}),
     ))
 }
-async fn use_ticket(State(app): State<Arc<App>>, Path(ticket): Path<String>) -> Api<Response> {
+async fn use_ticket(
+    State(app): State<Arc<App>>,
+    Path(ticket): Path<String>,
+    headers: HeaderMap,
+) -> Api<Response> {
     let (created, p, target) = app
         .tickets
         .lock()
@@ -311,7 +329,7 @@ async fn use_ticket(State(app): State<Arc<App>>, Path(ticket): Path<String>) -> 
     }
     let mut response = match target {
         DownloadTarget::Export { id } => {
-            export_download(State(app), Extension(p), Path(id)).await?
+            export_download(State(app), Extension(p), Path(id), headers).await?
         }
         DownloadTarget::Archive {
             dataset_id,
@@ -552,8 +570,18 @@ async fn create_export(
     let search = request.search.clone();
     let limit = app.config.query.max_export_rows;
     let (plan, permit) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let mut plan = query::plan(&planned, &search, storage.as_ref(), limit, None)?;
+        let mut plan = query::plan(
+            &planned,
+            &search,
+            storage.as_ref(),
+            limit
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("export limit overflow"))?,
+            None,
+        )?;
         if plan.files.is_empty() {
+            let fingerprint = plan.fingerprint;
+            let snapshot = plan.snapshot;
             let mut empty = planned;
             empty.objects.truncate(1);
             plan = query::plan(
@@ -566,6 +594,8 @@ async fn create_export(
                 0,
                 None,
             )?;
+            plan.fingerprint = fingerprint;
+            plan.snapshot = snapshot;
         }
         Ok((plan, permit))
     })
@@ -582,6 +612,10 @@ async fn create_export(
         created: crate::monitoring::now(),
         bytes: None,
         sha256: None,
+        rows: None,
+        truncated: None,
+        next_cursor: None,
+        snapshot: Some(plan.snapshot.clone()),
         file: None,
     };
     app.catalog
@@ -614,9 +648,21 @@ async fn create_export(
             copy.config.query.clone(),
             dir.clone(),
             permit,
-            move |connection| -> Result<Arc<ExportArtifact>> {
-                let _materialized = plan._materialized;
+            move |connection| -> Result<_> {
+                let _materialized = &plan._materialized;
                 let c = connection;
+                // Materialize the bounded selection once, including a look-ahead
+                // row. COPY and continuation metadata use exactly these rows.
+                c.execute(&format!("CREATE TEMP TABLE export_selection AS {}", plan.sql),
+                    duckdb::params_from_iter(plan.values.iter()))?;
+                let count: u64 = c.query_row("SELECT count(*) FROM export_selection", [], |r| r.get(0))?;
+                let truncated = count > limit as u64;
+                let next_cursor = if truncated {
+                    let (path, row): (String,u64) = c.query_row(&format!(
+                        "SELECT filename,file_row_number FROM export_selection ORDER BY {},file_row_number LIMIT 1 OFFSET {}", plan.order_sql, limit-1), [], |r| Ok((r.get(0)?,r.get(1)?)))?;
+                    let object = &plan.files.iter().find(|(p,_)| p == &path).ok_or_else(|| anyhow::anyhow!("unregistered export object"))?.1;
+                    Some(plan.cursor(object,row)?)
+                } else { None };
                 let directory = export_store.directory(&export_job.id)?;
                 std::fs::create_dir(&directory)?;
                 let file = directory.join("data.partial");
@@ -656,13 +702,14 @@ async fn create_export(
                         .collect()
                 };
                 let sql = format!(
-                    "COPY (SELECT {} FROM ({}) export_data) TO '{}' ({})",
+                    "COPY (SELECT {} FROM export_selection ORDER BY {},file_row_number LIMIT {}) TO '{}' ({})",
                     columns.join(","),
-                    plan.sql,
+                    plan.order_sql,
+                    limit,
                     target,
                     options
                 );
-                let result = c.execute(&sql, duckdb::params_from_iter(plan.values.iter()));
+                let result = c.execute(&sql, []);
                 done.store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = monitor.join();
                 result?;
@@ -679,15 +726,19 @@ async fn create_export(
                 std::fs::rename(&file, &final_path)?;
                 export_store::sync_dir(&directory)?;
                 export_store::sync_dir(directory.parent().unwrap())?;
-                Ok(Arc::new(ExportArtifact { path: final_path }))
+                Ok((Arc::new(ExportArtifact { path: final_path }), count.min(limit as u64), truncated, next_cursor))
             },
         )
         .await;
         match result {
-            Ok(file) => match export_store::fingerprint(&file.path) {
+            Ok((file, rows, truncated, next_cursor)) => match export_store::fingerprint(&file.path)
+            {
                 Ok((bytes, hash)) => {
                     background_job.bytes = Some(bytes);
                     background_job.sha256 = Some(hash);
+                    background_job.rows = Some(rows);
+                    background_job.truncated = Some(truncated);
+                    background_job.next_cursor = next_cursor;
                     background_job.status = "READY".into();
                     background_job.file = Some(file);
                 }
@@ -727,9 +778,6 @@ async fn create_export(
     });
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
-async fn stream(file: tokio::fs::File, name: String, mime: &'static str) -> Api<Response> {
-    stream_owned(file, name, mime, None).await
-}
 async fn stream_owned(
     file: tokio::fs::File,
     name: String,
@@ -760,29 +808,112 @@ async fn export_download(
     State(app): State<Arc<App>>,
     Extension(p): Extension<Principal>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Api<Response> {
     let j = get_job(&app, &p, &id).await?;
     let path = j
         .file
         .as_ref()
         .ok_or(ApiError(StatusCode::CONFLICT, "export is not ready"))?;
-    let file = tokio::fs::File::open(&path.path)
+    let mut file = tokio::fs::File::open(&path.path)
         .await
         .map_err(|e| internal(e.into()))?;
     let d = dataset(&app, &p, &j.dataset_id).await?;
     app.catalog
         .audit(&p.name, &d, "EXPORT_DOWNLOADED", &j.id, 0)
         .map_err(internal)?;
-    stream(
-        file,
-        format!("export-{}.{}", j.id, j.format),
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let size = file.metadata().await.map_err(|e| internal(e.into()))?.len();
+    if j.bytes != Some(size) {
+        return Err(ApiError(StatusCode::CONFLICT, "export size changed"));
+    }
+    let etag = format!(
+        "\"{}\"",
+        j.sha256.as_ref().ok_or(ApiError(
+            StatusCode::CONFLICT,
+            "export checksum unavailable"
+        ))?
+    );
+    let range = headers.get(header::RANGE).filter(|_| {
+        headers
+            .get(header::IF_RANGE)
+            .is_none_or(|v| v.as_bytes() == etag.as_bytes())
+    });
+    let interval = match range {
+        None => None,
+        Some(value) => match value.to_str().ok().and_then(|s| byte_range(s, size)) {
+            Some(interval) => Some(interval),
+            None => {
+                return Ok((
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [
+                        (header::CONTENT_RANGE, format!("bytes */{size}")),
+                        (header::ACCEPT_RANGES, "bytes".into()),
+                        (header::ETAG, etag),
+                    ],
+                )
+                    .into_response());
+            }
+        },
+    };
+    let (start, length) = interval.map_or((0, size), |(start, end)| (start, end - start + 1));
+    file.seek(std::io::SeekFrom::Start(start))
+        .await
+        .map_err(|e| internal(e.into()))?;
+    let mut response =
+        Body::from_stream(tokio_util::io::ReaderStream::new(file.take(length))).into_response();
+    let output = response.headers_mut();
+    output.insert(header::CONTENT_LENGTH, length.into());
+    output.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+    output.insert(header::ETAG, etag.parse().unwrap());
+    output.insert(
+        header::CONTENT_DISPOSITION,
+        format!("attachment; filename=\"export-{}.{}\"", j.id, j.format)
+            .parse()
+            .unwrap(),
+    );
+    output.insert(
+        header::CONTENT_TYPE,
         match j.format.as_str() {
             "csv" => "text/csv",
             "jsonl" => "application/x-ndjson",
             _ => "application/vnd.apache.parquet",
-        },
-    )
-    .await
+        }
+        .parse()
+        .unwrap(),
+    );
+    if let Some((start, end)) = interval {
+        output.insert(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{size}").parse().unwrap(),
+        );
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+    }
+    Ok(response)
+}
+fn byte_range(value: &str, size: u64) -> Option<(u64, u64)> {
+    let (first, last) = value.strip_prefix("bytes=")?.split_once('-')?;
+    if size == 0 || last.contains('-') {
+        return None;
+    }
+    let number = |s: &str| {
+        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+            s.parse::<u64>().ok()
+        } else {
+            None
+        }
+    };
+    if first.is_empty() {
+        let length = number(last)?;
+        return (length > 0).then(|| (size.saturating_sub(length), size - 1));
+    }
+    let start = number(first)?;
+    let end = if last.is_empty() {
+        size - 1
+    } else {
+        number(last)?.min(size - 1)
+    };
+    (start < size && start <= end).then_some((start, end))
 }
 async fn archive_download(
     State(app): State<Arc<App>>,

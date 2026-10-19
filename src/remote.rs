@@ -6,11 +6,11 @@ use object_store::{GetOptions, ObjectStore, path::Path as ObjectPath};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
-    io::Write,
+    collections::{BTreeSet, VecDeque},
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -62,6 +62,7 @@ pub enum Provider {
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
+    pub download_concurrency: usize,
     pub max_object_bytes: u64,
     pub max_staging_bytes: u64,
     pub max_manifest_bytes: u64,
@@ -72,6 +73,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            download_concurrency: 4,
             max_object_bytes: 128 * 1024 * 1024,
             max_staging_bytes: 2 * 1024 * 1024 * 1024,
             max_manifest_bytes: 8 * 1024 * 1024,
@@ -144,7 +146,8 @@ impl RemoteConfig {
         );
         let l = &self.limits;
         ensure!(
-            l.max_object_bytes > 0
+            (1..=8).contains(&l.download_concurrency)
+                && l.max_object_bytes > 0
                 && l.max_object_bytes <= 128 * 1024 * 1024
                 && l.max_staging_bytes >= l.max_object_bytes
                 && l.max_staging_bytes <= 1024 * 1024 * 1024 * 1024
@@ -362,11 +365,26 @@ impl Drop for Lease {
         self.budget.used.fetch_sub(self.bytes, Ordering::SeqCst);
     }
 }
+pub(crate) struct CachedObject {
+    key: String,
+    hash: String,
+    etag: String,
+    file: tempfile::NamedTempFile,
+    _lease: Lease,
+}
 pub struct RemoteStorage {
+    runtime: Option<tokio::runtime::Runtime>,
+    store: Mutex<Option<Arc<dyn ObjectStore>>>,
+    cache: Mutex<VecDeque<Arc<CachedObject>>>,
+    flights: [Mutex<()>; 32],
     config: RemoteConfig,
     budget: Arc<Budget>,
 }
 impl RemoteStorage {
+    #[cfg(test)]
+    pub(crate) fn clear_cache(&self) {
+        self.cache.lock().unwrap().clear();
+    }
     #[cfg(test)]
     pub(crate) fn staged_bytes(&self) -> u64 {
         self.budget.used.load(Ordering::SeqCst)
@@ -383,6 +401,15 @@ impl RemoteStorage {
             std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
         }
         Ok(Self {
+            runtime: Some(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()?,
+            ),
+            store: Mutex::new(None),
+            cache: Mutex::new(VecDeque::new()),
+            flights: std::array::from_fn(|_| Mutex::new(())),
             budget: Arc::new(Budget {
                 used: AtomicU64::new(0),
                 max: config.limits.max_staging_bytes,
@@ -407,12 +434,25 @@ impl RemoteStorage {
                 .map_err(|_| anyhow!("remote storage worker failed"))?
         })
     }
-    fn runtime() -> Result<tokio::runtime::Runtime> {
-        Ok(tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?)
+    fn store(&self) -> Result<Arc<dyn ObjectStore>> {
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| anyhow!("storage client lock failed"))?;
+        if store.is_none() {
+            *store = Some(Arc::from(self.config.build()?));
+        }
+        Ok(store.as_ref().unwrap().clone())
     }
 }
+impl Drop for RemoteStorage {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Manifest {
     format_version: u32,
@@ -501,11 +541,11 @@ impl ArchiveStorage for RemoteStorage {
     }
     fn discover(&self) -> Result<Vec<StoredObject>> {
         self.run(|| {
-            Self::runtime()?.block_on(async {
+            self.runtime.as_ref().unwrap().block_on(async {
                 tokio::time::timeout(
                     Duration::from_secs(self.config.limits.timeout_seconds),
                     async {
-                        let store = self.config.build()?;
+                        let store = self.store()?;
                         let prefix = (!self.config.prefix.is_empty())
                             .then(|| ObjectPath::from(self.config.prefix.clone()));
                         let mut listing = store.list(prefix.as_ref());
@@ -583,6 +623,48 @@ impl ArchiveStorage for RemoteStorage {
             })
         })
     }
+    fn materialize_many(&self, objects: &[&StoredObject]) -> Result<Vec<Materialized>> {
+        if objects.is_empty() {
+            return Ok(vec![]);
+        }
+        let started = std::time::Instant::now();
+        let chunk_size = objects
+            .len()
+            .div_ceil(self.config.limits.download_concurrency);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = objects
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|object| {
+                                ensure!(
+                                    started.elapsed()
+                                        < Duration::from_secs(self.config.limits.timeout_seconds),
+                                    "remote query preparation timed out"
+                                );
+                                self.materialize(object)
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                })
+                .collect();
+            let mut result = Vec::with_capacity(objects.len());
+            for worker in workers {
+                result.extend(
+                    worker
+                        .join()
+                        .map_err(|_| anyhow!("remote preparation worker failed"))??,
+                );
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(self.config.limits.timeout_seconds),
+                "remote query preparation timed out"
+            );
+            Ok(result)
+        })
+    }
     fn materialize(&self, object: &StoredObject) -> Result<Materialized> {
         ensure!(
             object.size > 0 && object.size <= self.config.limits.max_object_bytes,
@@ -592,19 +674,113 @@ impl ArchiveStorage for RemoteStorage {
             .sha256
             .as_ref()
             .ok_or_else(|| anyhow!("remote object has no manifest checksum"))?;
-        let lease = self.reserve(object.size)?;
+        // Striped single-flight locks bound bookkeeping independently of object count.
+        let stripe = object
+            .key
+            .bytes()
+            .fold(0usize, |n, b| n.wrapping_mul(31).wrapping_add(b as usize))
+            % self.flights.len();
+        let _flight = self.flights[stripe]
+            .lock()
+            .map_err(|_| anyhow!("cache lock failed"))?;
+        let cached = {
+            let cache = self
+                .cache
+                .lock()
+                .map_err(|_| anyhow!("cache lock failed"))?;
+            cache
+                .iter()
+                .find(|c| c.key == object.key && c.hash == *hash && c._lease.bytes == object.size)
+                .cloned()
+        };
+        if let Some(cached) = cached {
+            let meta = self.run(|| {
+                self.runtime.as_ref().unwrap().block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(self.config.limits.timeout_seconds),
+                        self.store()?.head(&self.config.key(&object.key)?),
+                    )
+                    .await
+                    .map_err(|_| anyhow!("remote version check timed out"))?
+                    .map_err(remote_error)
+                })
+            })?;
+            if meta.e_tag.as_ref() == Some(&cached.etag) && meta.size == object.size {
+                // Local cache state is private; also detect accidental local corruption.
+                let mut file = std::fs::File::open(cached.file.path())?;
+                ensure!(
+                    file.metadata()?.len() == object.size,
+                    "cached object size mismatch"
+                );
+                let mut digest = Sha256::new();
+                let mut buffer = [0u8; 65536];
+                let mut bytes = 0u64;
+                loop {
+                    let count = file.read(&mut buffer)?;
+                    if count == 0 {
+                        break;
+                    }
+                    bytes += count as u64;
+                    ensure!(bytes <= object.size, "cached object exceeds manifest size");
+                    digest.update(&buffer[..count]);
+                }
+                ensure!(
+                    bytes == object.size && format!("{:x}", digest.finalize()) == *hash,
+                    "cached object checksum mismatch"
+                );
+                let mut cache = self
+                    .cache
+                    .lock()
+                    .map_err(|_| anyhow!("cache lock failed"))?;
+                cache.retain(|c| !Arc::ptr_eq(c, &cached));
+                while cache.len() >= 256 {
+                    cache.pop_front();
+                }
+                cache.push_back(cached.clone());
+                return Ok(Materialized {
+                    path: cached.file.path().to_owned(),
+                    _temporary: None,
+                    _lease: None,
+                    _cached: Some(cached),
+                });
+            }
+            self.cache
+                .lock()
+                .map_err(|_| anyhow!("cache lock failed"))?
+                .retain(|c| !Arc::ptr_eq(c, &cached));
+        }
+        let lease = {
+            let mut cache = self
+                .cache
+                .lock()
+                .map_err(|_| anyhow!("cache lock failed"))?;
+            // Evict only idle entries. Active responses continue to own their leases.
+            while self
+                .budget
+                .used
+                .load(Ordering::SeqCst)
+                .saturating_add(object.size)
+                > self.budget.max
+            {
+                if let Some(i) = cache.iter().position(|c| Arc::strong_count(c) == 1) {
+                    cache.remove(i);
+                } else {
+                    break;
+                }
+            }
+            self.reserve(object.size)?
+        };
         let mut temporary = tempfile::Builder::new()
             .prefix("object-")
             .suffix(".parquet")
             .tempfile_in(self.budget.directory.path())?;
-        self.run(|| {
-            Self::runtime()?.block_on(async {
+        let etag = self.run(|| {
+            self.runtime.as_ref().unwrap().block_on(async {
                 tokio::time::timeout(
                     Duration::from_secs(self.config.limits.timeout_seconds),
                     async {
                         let response = self
-                            .config
-                            .build()?
+                            .store()?
                             .get(&self.config.key(&object.key)?)
                             .await
                             .map_err(remote_error)?;
@@ -612,6 +788,7 @@ impl ArchiveStorage for RemoteStorage {
                             response.meta.size == object.size,
                             "remote object size mismatch"
                         );
+                        let etag = response.meta.e_tag.clone();
                         let mut stream = response.into_stream();
                         let mut count = 0u64;
                         let mut digest = Sha256::new();
@@ -629,14 +806,38 @@ impl ArchiveStorage for RemoteStorage {
                             "remote object checksum mismatch"
                         );
                         temporary.flush()?;
-                        Ok(())
+                        Ok(etag)
                     },
                 )
                 .await
                 .map_err(|_| anyhow!("remote download timed out"))?
             })
         })?;
+        if let Some(etag) = etag {
+            let cached = Arc::new(CachedObject {
+                key: object.key.clone(),
+                hash: hash.clone(),
+                etag,
+                file: temporary,
+                _lease: lease,
+            });
+            let mut cache = self
+                .cache
+                .lock()
+                .map_err(|_| anyhow!("cache lock failed"))?;
+            while cache.len() >= 256 {
+                cache.pop_front();
+            }
+            cache.push_back(cached.clone());
+            return Ok(Materialized {
+                path: cached.file.path().to_owned(),
+                _temporary: None,
+                _lease: None,
+                _cached: Some(cached),
+            });
+        }
         Ok(Materialized {
+            _cached: None,
             path: temporary.path().to_owned(),
             _temporary: Some(temporary),
             _lease: Some(lease),
@@ -648,6 +849,141 @@ impl ArchiveStorage for RemoteStorage {
 pub(crate) mod tests {
     use super::*;
     use serde_json::json;
+    fn memory() -> RemoteStorage {
+        let mut config = config(true);
+        config.limits.max_object_bytes = 128;
+        config.limits.max_staging_bytes = 128;
+        let storage = RemoteStorage::new(config, &std::env::temp_dir()).unwrap();
+        *storage.store.lock().unwrap() = Some(Arc::new(object_store::memory::InMemory::new()));
+        storage
+    }
+    fn put_memory(storage: &RemoteStorage, key: &str, bytes: Vec<u8>) -> StoredObject {
+        let object = StoredObject {
+            key: key.into(),
+            size: bytes.len() as u64,
+            modified: String::new(),
+            sha256: Some(format!("{:x}", Sha256::digest(&bytes))),
+            rows: Some(1),
+        };
+        storage
+            .run(|| {
+                storage.runtime.as_ref().unwrap().block_on(async {
+                    storage
+                        .store()?
+                        .put(&storage.config.key(key)?, bytes.into())
+                        .await?;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        object
+    }
+    #[test]
+    fn parallel_preparation_preserves_order_and_rejects_corruption() {
+        let storage = memory();
+        let objects: Vec<_> = (0..3)
+            .map(|n| put_memory(&storage, &format!("{n}.parquet"), vec![n; 32]))
+            .collect();
+        let references: Vec<_> = objects.iter().collect();
+        let materialized = storage.materialize_many(&references).unwrap();
+        for (n, item) in materialized.iter().enumerate() {
+            assert_eq!(std::fs::read(&item.path).unwrap(), vec![n as u8; 32]);
+        }
+        std::fs::write(&materialized[1].path, vec![9; 32]).unwrap();
+        assert!(storage.materialize_many(&references).is_err());
+        drop(materialized);
+        storage.clear_cache();
+        assert_eq!(storage.staged_bytes(), 0);
+    }
+    #[test]
+    fn cache_reuses_verified_files_and_detects_remote_and_local_corruption() {
+        let storage = memory();
+        let object = put_memory(&storage, "a.parquet", vec![1; 64]);
+        let first = storage.materialize(&object).unwrap();
+        let second = storage.materialize(&object).unwrap();
+        assert_eq!(first.path, second.path);
+        assert_eq!(storage.staged_bytes(), 64);
+        std::fs::write(&first.path, vec![2; 64]).unwrap();
+        assert!(
+            storage
+                .materialize(&object)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("cached object checksum")
+        );
+    }
+    #[test]
+    fn cache_rejects_replaced_and_deleted_remote_objects() {
+        let storage = memory();
+        let object = put_memory(&storage, "a.parquet", vec![1; 64]);
+        drop(storage.materialize(&object).unwrap());
+        put_memory(&storage, "a.parquet", vec![2; 64]);
+        assert!(storage.materialize(&object).is_err());
+        assert_eq!(storage.staged_bytes(), 0);
+        let object = put_memory(&storage, "b.parquet", vec![3; 64]);
+        drop(storage.materialize(&object).unwrap());
+        storage
+            .run(|| {
+                storage.runtime.as_ref().unwrap().block_on(async {
+                    storage
+                        .store()?
+                        .delete(&storage.config.key("b.parquet")?)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert!(storage.materialize(&object).is_err());
+    }
+    #[test]
+    fn concurrent_readers_share_one_verified_file() {
+        let storage = memory();
+        let object = put_memory(&storage, "a.parquet", vec![1; 64]);
+        let barrier = std::sync::Barrier::new(8);
+        let paths = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        storage.materialize(&object).unwrap().path
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(paths.iter().all(|p| p == &paths[0]));
+        assert_eq!(storage.staged_bytes(), 64);
+    }
+    #[tokio::test]
+    async fn shutdown_inside_async_context_cleans_idle_cache() {
+        let storage = memory();
+        let object = put_memory(&storage, "a.parquet", vec![1; 64]);
+        let path = storage.materialize(&object).unwrap().path;
+        assert!(path.exists());
+        drop(storage);
+        assert!(!path.exists());
+    }
+    #[test]
+    fn cache_evicts_idle_files_but_keeps_active_readers_within_budget() {
+        let storage = memory();
+        let a = put_memory(&storage, "a.parquet", vec![1; 64]);
+        let b = put_memory(&storage, "b.parquet", vec![2; 64]);
+        let c = put_memory(&storage, "c.parquet", vec![3; 64]);
+        let pinned = storage.materialize(&a).unwrap();
+        let idle = storage.materialize(&b).unwrap().path;
+        let third = storage.materialize(&c).unwrap();
+        assert!(pinned.path.exists());
+        assert!(!idle.exists());
+        assert_eq!(storage.staged_bytes(), 128);
+        assert!(storage.materialize(&b).is_err());
+        drop(pinned);
+        assert!(storage.materialize(&b).is_ok());
+        assert!(third.path.exists());
+    }
     pub(crate) fn config(azure: bool) -> RemoteConfig {
         let provider = if azure {
             Provider::Azure {

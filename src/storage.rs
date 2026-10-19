@@ -18,11 +18,18 @@ pub struct StoredObject {
 /// Owns any temporary file and its disk-budget reservation until the query or
 /// response stream finishes. Local files have no temporary-file lease.
 pub struct Materialized {
+    pub(crate) _cached: Option<std::sync::Arc<crate::remote::CachedObject>>,
     pub path: PathBuf,
     pub(crate) _temporary: Option<tempfile::NamedTempFile>,
     pub(crate) _lease: Option<crate::remote::Lease>,
 }
 pub trait ArchiveStorage: Send + Sync {
+    fn materialize_many(&self, objects: &[&StoredObject]) -> Result<Vec<Materialized>> {
+        objects
+            .iter()
+            .map(|object| self.materialize(object))
+            .collect()
+    }
     fn check_selection(&self, _bytes: u64) -> Result<()> {
         Ok(())
     }
@@ -42,6 +49,7 @@ pub trait ArchiveStorage: Send + Sync {
             "archive changed; refresh catalog before reading"
         );
         Ok(Materialized {
+            _cached: None,
             path,
             _temporary: None,
             _lease: None,

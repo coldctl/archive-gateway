@@ -129,16 +129,39 @@ namespace requires a separate state directory so old catalog rows cannot cross r
 ### Temporary storage and limits
 
 DuckDB receives verified local temporary paths, never remote URLs or credentials.
-File-level pruning occurs before downloads, but each selected object is downloaded
+File-level pruning occurs before downloads. Cache misses download selected objects
 in full; this version does not offer HTTP range queries or a persistent remote cache.
+Unfiltered pages use verified footer row counts to select only the object prefix
+needed for the page and look-ahead row. Continuations skip fully consumed objects.
+Filtered queries never assume that unfiltered row counts predict matching rows.
+Exact, short UTF-8 footer bounds support conservative equality/IN pruning, including
+text-encoded MySQL keys. Missing, inexact, invalid, nested or oversized string bounds
+fall back to scanning. Text bounds are lexical, never numeric coercions.
+Search responses include `bytes_selected` and `files_pruned`; selected bytes are
+logical input bytes, not a measurement of network transfer on cache hits.
+Existing catalogs rebuild metadata once on their first refresh after this upgrade;
+that refresh re-reads objects and invalidates previously issued snapshot cursors.
 Large broad searches can therefore incur significant I/O and transfer cost. Narrow
 filters or provision the staging budget to fit all selected files.
 
 Defaults are 128 MiB per object, 2 GiB total live remote staging per process,
 8 MiB per manifest, 10,000 manifests and 100,000 objects. Downloads reserve the same
 shared staging budget as queries; concurrent work fails safely when it is exhausted.
-Temporary files remain owned until their query/export or response stream ends,
-then are removed. Original download streams retain a worker slot until completion
+Selected objects are prepared with up to four workers per query by default. Set
+`[remote.limits] download_concurrency = 1` for serial preparation, or choose 1–8.
+This covers downloads, remote version checks and local checksum verification;
+integrity checks are unchanged. Query concurrency multiplies these worker counts,
+while all requests still share the same process-wide staging-byte budget.
+Verified files are reused in a process-local LRU cache of at most 256 objects,
+within the same staging-byte budget. Each cache hit checks the remote ETag and
+size and streams a local SHA-256 check before use. Changed or deleted objects
+cannot fall back to stale cached data; objects without ETags are not cached.
+Concurrent reads of the same object share its download. Idle files are evicted
+under budget pressure; active readers keep their file and byte reservation alive.
+The cache is removed on clean shutdown and never survives a process restart.
+Storage clients and their HTTP connection pools are reused; restart after rotating
+static environment credentials. SDK-managed identity credentials refresh normally.
+Original download streams retain a worker slot until completion
 or disconnect. No full-bucket mirror is created. Failed reads remove their partial
 files. The budget covers remote input files, not existing DuckDB/export disk limits.
 Keep enough free disk for all three and protect the state directory with OS access
@@ -247,8 +270,14 @@ No SQL console, user source paths or user export destinations exist.
 
 Export bodies contain `dataset_id`, `format` (`csv`, `parquet`, `jsonl`), and
 `search` with the same filters/projection. Exports use the configured row cap,
-independent of the interactive limit. Every job reports `row_limit`; exports
-are bounded extracts, not a promise of the full result set. Download-ticket
+independent of the interactive limit. READY jobs report `rows`, `truncated`,
+`next_cursor`, and `snapshot` alongside `row_limit`. A capped result is an export
+part: create the next export with the same filters/columns and `search.cursor`
+set to `next_cursor`. Continue until `truncated` is false. Each part is a complete
+CSV (with its own header), JSONL, or Parquet file; do not concatenate Parquet bytes.
+The UI offers Export next part for queries created in the current unlocked browser
+session. API clients should retain their original query and continuation cursor.
+Download-ticket
 bodies are `{"kind":"export","id":"..."}` or
 `{"kind":"archive","dataset_id":"...","object_id":"..."}`.
 
@@ -279,14 +308,34 @@ Only known files in recorded export directories are cleaned up. Unexpected files
 links block cleanup instead of triggering recursive deletion. A per-state-directory
 lock prevents two servers from recovering the same jobs concurrently. Stop the gateway
 before backing up catalog.sqlite, exports.sqlite and the exports directory together.
-Downloads remain bounded extracts with no range/resume protocol.
+Completed exports support single HTTP byte ranges on the authenticated download
+endpoint, including open-ended and suffix ranges. Responses advertise
+`Accept-Ranges: bytes` and a strong checksum `ETag`. Use `Range: bytes=<offset>-`
+and `If-Range: <saved-etag>` to resume after a disconnect or Gateway restart.
+Matching ranges return 206; invalid/unsatisfiable ranges return 416 with
+`Content-Range: bytes */<size>`. A mismatched If-Range returns the full 200 response;
+clients must replace, rather than append to, their partial file. Multi-ranges are
+not supported. Fresh single-use download tickets also accept a Range header.
+Resume requires an unexpired READY artifact and current ownership/tenant grants.
+Restart recovery verifies its checksum. A PREPARING part interrupted by restart
+still requires resubmission with the original query/cursor; generation does not
+checkpoint midway through an individual part. Already completed parts need not
+be regenerated. Older persisted jobs have unknown (`null`) completeness metadata.
 
 Audit events store user, tenant, dataset, operation, fingerprint and result
 counts in `catalog.sqlite`. Structured tracing reports selected files, durations,
 rows and failures without returned records. Set `RUST_LOG=info` to see these.
-V1 provides a bounded first page, not deep pagination or a total matching count.
+Search uses stable keyset pagination ordered by catalog object ID and file row
+number. Responses include `effective_limit`, `truncated`, `next_cursor`, and
+`snapshot`. Submit `next_cursor` as `cursor` with the same filters and columns
+to fetch the next page; the page size may change. Cursors are opaque client
+continuations, not credentials: every request checks current tenant access.
+They survive restart and unchanged catalog refresh. A changed dataset snapshot,
+query, or malformed cursor returns HTTP 409 with instructions to restart;
+there is no silent continuation across archive additions/removals/schema changes.
+No total matching count is computed. The UI provides a Next page control.
 S3/Azure storage, durable export recovery and authenticated metrics are implemented.
-Dataset-level grant overrides and keyset pagination remain future work.
+Dataset-level grant overrides remain future work.
 
 ## Validation and benchmarks
 

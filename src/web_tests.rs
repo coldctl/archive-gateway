@@ -5,6 +5,223 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const TOKEN: &str = "test-token-with-at-least-32-characters";
+
+#[tokio::test]
+async fn file_pruning_preserves_filtered_and_paginated_results() {
+    let f = fixture();
+    // Each existing file contains one row: the plan can prove only one file
+    // is needed when its requested limit is one.
+    let plan = query::plan(&f.d, &Search::default(), f.app.storage.as_ref(), 1, None).unwrap();
+    assert_eq!(plan.files.len(), 1);
+    assert_eq!(plan.files_pruned, 1);
+    assert!(plan.bytes_selected < f.d.size_bytes);
+    let request: Search = serde_json::from_value(
+        json!({"filters":[{"column":"severity","op":"=","values":["MISSING"]}]}),
+    )
+    .unwrap();
+    let plan = query::plan(&f.d, &request, f.app.storage.as_ref(), 101, None).unwrap();
+    assert!(plan.files.is_empty());
+    assert_eq!(plan.bytes_selected, 0);
+    let request: Search = serde_json::from_value(
+        json!({"filters":[{"column":"severity","op":"IN","values":["MISSING","HIGH"]}]}),
+    )
+    .unwrap();
+    let plan = query::plan(&f.d, &request, f.app.storage.as_ref(), 1, None).unwrap();
+    assert_eq!(
+        plan.files.len(),
+        2,
+        "filtered limit cannot use unfiltered footer counts"
+    );
+    // Unknown/missing statistics must always fall back to a scan.
+    let mut no_stats = f.d.clone();
+    for object in &mut no_stats.objects {
+        object.ranges.clear();
+    }
+    let plan = query::plan(&no_stats, &request, f.app.storage.as_ref(), 1, None).unwrap();
+    assert_eq!(plan.files.len(), 2);
+}
+
+#[tokio::test]
+async fn pagination_is_complete_bound_to_query_and_rejects_catalog_changes() {
+    let f = fixture();
+    let uri = format!("/api/datasets/{}/search", f.d.id);
+    let (status, first) = call(&f, "POST", &uri, Some(json!({"limit":1})), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["effective_limit"], 1);
+    let cursor = first["next_cursor"].clone();
+    assert!(cursor.is_string());
+    // An unchanged refresh and changed page size must preserve the sequence.
+    f.app
+        .catalog
+        .refresh(f.app.storage.as_ref(), &f.app.config.storage)
+        .unwrap();
+    let (status, second) = call(
+        &f,
+        "POST",
+        &uri,
+        Some(json!({"limit":20,"cursor":cursor})),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["records"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        second["files_selected"], 1,
+        "exhausted cursor object is skipped"
+    );
+    assert_eq!(second["truncated"], false);
+    assert!(second["next_cursor"].is_null());
+    assert_ne!(
+        first["records"][0]["data"]["id"],
+        second["records"][0]["data"]["id"]
+    );
+    for request in [
+        json!({"cursor":"garbage"}),
+        json!({"cursor":cursor,"columns":["id"]}),
+        json!({"cursor":cursor,"filters":[{"column":"id","op":"=","values":[1]}]}),
+    ] {
+        assert_eq!(
+            call(&f, "POST", &uri, Some(request), Some(TOKEN)).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    assert_eq!(
+        call(&f, "POST", &uri, Some(json!({"cursor":cursor})), None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    std::fs::remove_file(f.app.config.storage.join(&f.d.objects[0].stored.key)).unwrap();
+    f.app
+        .catalog
+        .refresh(f.app.storage.as_ref(), &f.app.config.storage)
+        .unwrap();
+    assert_eq!(
+        call(
+            &f,
+            "POST",
+            &uri,
+            Some(json!({"cursor":cursor})),
+            Some(TOKEN)
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+}
+
+async fn ready_export(f: &Fixture, request: Value) -> Value {
+    let (status, job) = call(f, "POST", "/api/exports", Some(request), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+    for _ in 0..400 {
+        let (_, j) = call(
+            f,
+            "GET",
+            &format!("/api/exports/{}", job["id"].as_str().unwrap()),
+            None,
+            Some(TOKEN),
+        )
+        .await;
+        assert_ne!(j["status"], "FAILED", "{j}");
+        if j["status"] == "READY" {
+            return j;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("export did not complete");
+}
+
+#[tokio::test]
+async fn export_continuation_and_range_download_survive_recovery() {
+    let mut f = fixture();
+    Arc::get_mut(&mut f.app)
+        .unwrap()
+        .config
+        .query
+        .max_export_rows = 1;
+    let first = ready_export(&f, json!({"dataset_id":f.d.id,"format":"jsonl"})).await;
+    assert_eq!(first["rows"], 1);
+    assert_eq!(first["truncated"], true);
+    let second = ready_export(
+        &f,
+        json!({"dataset_id":f.d.id,"format":"jsonl","search":{"cursor":first["next_cursor"]}}),
+    )
+    .await;
+    assert_eq!(second["rows"], 1);
+    assert_eq!(second["truncated"], false);
+    assert!(second["next_cursor"].is_null());
+    let recovered = f.app.exports.recover(3600).unwrap();
+    *f.app.jobs.lock().unwrap() = recovered;
+    let uri = format!("/api/exports/{}/download", first["id"].as_str().unwrap());
+    let get = |range: Option<&str>, if_range: Option<&str>| {
+        let mut request = Request::builder()
+            .uri(&uri)
+            .header("authorization", format!("Bearer {TOKEN}"));
+        if let Some(range) = range {
+            request = request.header("range", range);
+        }
+        if let Some(etag) = if_range {
+            request = request.header("if-range", etag);
+        }
+        router(f.app.clone()).oneshot(request.body(Body::empty()).unwrap())
+    };
+    let response = get(None, None).await.unwrap();
+    let etag = response.headers()[header::ETAG]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let full = to_bytes(response.into_body(), 65536).await.unwrap();
+    let response = get(Some("bytes=0-6"), Some(&etag)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        response.headers()[header::CONTENT_RANGE],
+        format!("bytes 0-6/{}", full.len())
+    );
+    let mut resumed = to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap()
+        .to_vec();
+    let response = get(Some("bytes=7-"), Some(&etag)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    resumed.extend_from_slice(&to_bytes(response.into_body(), 65536).await.unwrap());
+    assert_eq!(resumed, full);
+    assert_eq!(
+        get(Some("bytes=999999-"), None).await.unwrap().status(),
+        StatusCode::RANGE_NOT_SATISFIABLE
+    );
+    assert_eq!(
+        get(Some("bytes=0-6"), Some("\"wrong\""))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&f, "GET", &uri, None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let empty=ready_export(&f,json!({"dataset_id":f.d.id,"format":"csv","search":{"filters":[{"column":"id","op":"=","values":[99]}]}})).await;
+    assert_eq!(empty["rows"], 0);
+    assert_eq!(empty["truncated"], false);
+    assert_eq!(empty["snapshot"], first["snapshot"]);
+}
+
+#[test]
+fn single_byte_ranges_are_bounded() {
+    assert_eq!(byte_range("bytes=-3", 10), Some((7, 9)));
+    assert_eq!(byte_range("bytes=3-100", 10), Some((3, 9)));
+    for value in [
+        "bytes=4-3",
+        "bytes=-0",
+        "bytes=0-1,4-5",
+        "bytes=+1-",
+        "bytes=18446744073709551616-",
+    ] {
+        assert_eq!(byte_range(value, 10), None);
+    }
+    assert_eq!(byte_range("bytes=0-", 0), None);
+}
 #[tokio::test]
 async fn monitoring_is_admin_only_and_failure_history_survives_reopening() {
     let mut f = fixture();
@@ -730,7 +947,7 @@ async fn remote_gateway(azure: bool) {
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["records"][0]["data"]["id"], 2);
     assert_eq!(result["files_selected"], 1);
-    assert_eq!(storage.staged_bytes(), 0);
+    assert!(storage.staged_bytes() > 0);
     let record = &result["records"][0];
     let detail = format!(
         "/api/datasets/{}/records/{}/{}",
@@ -815,8 +1032,8 @@ async fn remote_gateway(azure: bool) {
         format!("{:x}", Sha256::digest(&bytes)),
         object.stored.sha256.as_ref().unwrap().as_str()
     );
-    assert_eq!(storage.staged_bytes(), 0);
-    // A disconnected download must drop its temporary-file and worker leases.
+    assert!(storage.staged_bytes() > 0);
+    // A disconnected download releases its reader; verified files remain cached.
     let response = router(f.app.clone())
         .oneshot(
             Request::builder()
@@ -830,7 +1047,7 @@ async fn remote_gateway(azure: bool) {
     assert_eq!(response.status(), StatusCode::OK);
     assert!(storage.staged_bytes() > 0);
     drop(response);
-    assert_eq!(storage.staged_bytes(), 0);
+    assert!(storage.staged_bytes() > 0);
     assert_eq!(f.app.workers.available_permits(), 2);
     // Verify stale catalog receipts detect a same-length out-of-band replacement.
     put(
@@ -859,6 +1076,8 @@ async fn remote_gateway(azure: bool) {
             .is_err()
     );
     assert_eq!(f.app.catalog.datasets().unwrap().len(), 3);
+    storage.clear_cache();
+    assert_eq!(storage.staged_bytes(), 0);
     let remaining = walkdir::WalkDir::new(&state)
         .into_iter()
         .filter_map(Result::ok)
@@ -883,6 +1102,10 @@ fn interrupted_exports_are_visible_and_only_owned_files_are_cleaned() {
         created: crate::monitoring::now(),
         bytes: None,
         sha256: None,
+        rows: None,
+        truncated: None,
+        next_cursor: None,
+        snapshot: None,
         file: None,
     };
     f.app.exports.save(&job).unwrap();

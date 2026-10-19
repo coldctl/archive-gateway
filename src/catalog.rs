@@ -14,6 +14,8 @@ pub struct Column {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Object {
+    #[serde(default)]
+    pub metadata_version: u8,
     pub id: String,
     pub stored: StoredObject,
     pub rows: i64,
@@ -187,7 +189,13 @@ impl Catalog {
             );
             let key = id(&serde_json::to_string(&(&tenant, &name))?);
             let object = match old.get(&stored.key) {
-                Some(o) if o.stored.size == stored.size && o.stored.modified == stored.modified => {
+                Some(o)
+                    if o.metadata_version == 1
+                        && o.stored.size == stored.size
+                        && o.stored.modified == stored.modified
+                        && o.stored.sha256 == stored.sha256
+                        && o.stored.rows == stored.rows =>
+                {
                     o.clone()
                 }
                 _ => metadata(storage, stored)?,
@@ -366,6 +374,53 @@ fn metadata(storage: &dyn ArchiveStorage, stored: StoredObject) -> Result<Object
         let name = descriptor.path().parts()[0].clone();
         let logical = format!("{:?}", descriptor.logical_type());
         let converted = format!("{:?}", descriptor.converted_type());
+        if logical.contains("String") || converted == "UTF8" {
+            let mut bounds: Option<(String, String)> = None;
+            let mut complete = true;
+            for group in reader.metadata().row_groups() {
+                if group.num_rows() == 0 {
+                    continue;
+                }
+                let Some(parquet::file::statistics::Statistics::ByteArray(stats)) =
+                    group.column(index).statistics()
+                else {
+                    complete = false;
+                    break;
+                };
+                if !stats.min_is_exact() || !stats.max_is_exact() {
+                    complete = false;
+                    break;
+                }
+                let Some((a, b)) = stats.min_opt().zip(stats.max_opt()) else {
+                    complete = false;
+                    break;
+                };
+                let (Ok(a), Ok(b)) = (std::str::from_utf8(a.data()), std::str::from_utf8(b.data()))
+                else {
+                    complete = false;
+                    break;
+                };
+                if a.len() > 256 || b.len() > 256 || a > b {
+                    complete = false;
+                    break;
+                }
+                bounds = Some(match bounds {
+                    Some((min, max)) => (min.min(a.into()), max.max(b.into())),
+                    None => (a.into(), b.into()),
+                });
+            }
+            if complete && let Some((min, max)) = bounds {
+                ranges.insert(
+                    name,
+                    Range {
+                        min,
+                        max,
+                        kind: "utf8".into(),
+                    },
+                );
+            }
+            continue;
+        }
         let (kind, multiplier) = if logical.contains("Timestamp") || converted.contains("TIMESTAMP")
         {
             if logical.contains("NANOS") {
@@ -437,6 +492,7 @@ fn metadata(storage: &dyn ArchiveStorage, stored: StoredObject) -> Result<Object
         .filter_map(|p| p.split_once('=').map(|(k, v)| (k.into(), v.into())))
         .collect();
     Ok(Object {
+        metadata_version: 1,
         id: id(&format!(
             "{}:{}:{}",
             stored.key, stored.size, stored.modified

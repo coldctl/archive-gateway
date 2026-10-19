@@ -22,6 +22,7 @@ pub struct Search {
     #[serde(default)]
     pub columns: Vec<String>,
     pub limit: Option<usize>,
+    pub cursor: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,18 +43,55 @@ pub struct Record {
 }
 #[derive(Serialize)]
 pub struct Results {
+    pub bytes_selected: u64,
+    pub files_pruned: usize,
     pub records: Vec<Record>,
     pub truncated: bool,
     pub files_selected: usize,
     pub fingerprint: String,
+    pub next_cursor: Option<String>,
+    pub snapshot: String,
+    pub effective_limit: usize,
 }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cursor {
+    version: u8,
+    snapshot: String,
+    query: String,
+    object: String,
+    row: u64,
+}
+#[derive(Debug)]
+pub struct CursorRejected;
+impl std::fmt::Display for CursorRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid or stale cursor; restart retrieval with the original filters")
+    }
+}
+impl std::error::Error for CursorRejected {}
 pub struct Plan {
+    pub bytes_selected: u64,
+    pub files_pruned: usize,
+    pub order_sql: String,
     pub bson: bool,
     pub _materialized: Vec<crate::storage::Materialized>,
     pub sql: String,
     pub values: Vec<Value>,
     pub files: Vec<(String, String)>,
     pub fingerprint: String,
+    pub snapshot: String,
+}
+impl Plan {
+    pub fn cursor(&self, object: &str, row: u64) -> Result<String> {
+        Ok(serde_json::to_string(&Cursor {
+            version: 1,
+            snapshot: self.snapshot.clone(),
+            query: self.fingerprint.clone(),
+            object: object.into(),
+            row,
+        })?)
+    }
 }
 pub fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
@@ -65,6 +103,34 @@ pub fn plan(
     limit: usize,
     record: Option<(&str, u64)>,
 ) -> Result<Plan> {
+    // Bind to catalog identity and contents, never temporary materialization paths.
+    let mut snapshot_dataset = d.clone();
+    snapshot_dataset.objects.sort_by(|a, b| a.id.cmp(&b.id));
+    let snapshot = id(&serde_json::to_string(&snapshot_dataset)?);
+    let fingerprint = id(&serde_json::to_string(&(
+        &request.filters,
+        &request.columns,
+    ))?);
+    let cursor = request
+        .cursor
+        .as_ref()
+        .map(|text| -> Result<Cursor> {
+            ensure!(text.len() <= 2048, "cursor too long");
+            let cursor: Cursor = serde_json::from_str(text)?;
+            ensure!(
+                cursor.version == 1 && cursor.snapshot == snapshot && cursor.query == fingerprint,
+                "cursor expired or query changed; restart retrieval"
+            );
+            ensure!(
+                d.objects
+                    .iter()
+                    .any(|o| o.id == cursor.object && cursor.row < o.rows as u64),
+                "invalid cursor position"
+            );
+            Ok(cursor)
+        })
+        .transpose()
+        .map_err(|_| CursorRejected)?;
     ensure!(
         request.filters.len() <= 32 && request.columns.len() <= d.schema.len(),
         "too many filters or columns"
@@ -188,28 +254,51 @@ pub fn plan(
     }
     let mut files = vec![];
     let mut materialized = vec![];
-    let selected: Vec<_> = d
+    let mut selected: Vec<_> = d
         .objects
         .iter()
         .filter(|o| {
             record.is_none_or(|(key, _)| key == o.id)
+                && cursor.as_ref().is_none_or(|c| {
+                    o.id > c.object || (o.id == c.object && c.row + 1 < o.rows as u64)
+                })
                 && !request.filters.iter().any(|f| excluded(o, f))
         })
         .collect();
+    selected.sort_by(|a, b| a.id.cmp(&b.id));
+    // With no predicate, footer counts prove which prefix contains the page
+    // plus its look-ahead row. Filtered queries must not make this assumption.
+    if request.filters.is_empty() && record.is_none() && limit > 0 {
+        let mut remaining = limit as u64;
+        let mut count = 0;
+        for object in &selected {
+            if remaining == 0 {
+                break;
+            }
+            let skipped = cursor
+                .as_ref()
+                .filter(|c| c.object == object.id)
+                .map_or(0, |c| c.row + 1);
+            let available = (object.rows as u64).saturating_sub(skipped);
+            remaining = remaining.saturating_sub(available);
+            count += 1;
+        }
+        selected.truncate(count);
+    }
+    let files_pruned = d.objects.len() - selected.len();
     let bytes = selected
         .iter()
         .try_fold(0u64, |sum, o| sum.checked_add(o.stored.size))
         .ok_or_else(|| anyhow::anyhow!("selected archive size overflow"))?;
     storage.check_selection(bytes)?;
     let started = std::time::Instant::now();
-    for o in selected {
-        ensure!(
-            storage
-                .preparation_timeout()
-                .is_none_or(|limit| started.elapsed() < limit),
-            "remote query preparation timed out"
-        );
-        let item = storage.materialize(&o.stored)?;
+    let objects: Vec<_> = selected.iter().map(|o| &o.stored).collect();
+    let prepared = storage.materialize_many(&objects)?;
+    ensure!(
+        prepared.len() == selected.len(),
+        "incomplete archive preparation"
+    );
+    for (o, item) in selected.into_iter().zip(prepared) {
         ensure!(
             storage
                 .preparation_timeout()
@@ -228,17 +317,44 @@ pub fn plan(
     if files.is_empty() && record.is_none() {
         // A typed empty relation avoids accessing even one irrelevant file.
         return Ok(Plan {
+            bytes_selected: bytes,
+            files_pruned,
+            order_sql: String::new(),
             bson,
             _materialized: materialized,
             sql: String::new(),
             values: vec![],
             files,
-            fingerprint: id(&serde_json::to_string(request)?),
+            fingerprint,
+            snapshot,
         });
     }
     ensure!(!files.is_empty(), "no archive objects selected");
     let mut values: Vec<_> = files.iter().map(|(p, _)| Value::Text(p.clone())).collect();
     values.extend(filter_values);
+    // Local paths may change across restarts; order by immutable catalog object ID.
+    let object_order = format!(
+        "CASE filename {} END",
+        files
+            .iter()
+            .map(|(path, object)| format!(
+                "WHEN '{}' THEN '{}'",
+                path.replace('\'', "''"),
+                object.replace('\'', "''")
+            ))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    if let Some(cursor) = cursor {
+        predicates.push(format!(
+            "({object_order} > ? OR ({object_order} = ? AND file_row_number > ?))"
+        ));
+        values.extend([
+            Value::Text(cursor.object.clone()),
+            Value::Text(cursor.object),
+            Value::UBigInt(cursor.row),
+        ]);
+    }
     if let Some((_, row)) = record {
         predicates.push("file_row_number = ?".into());
         values.push(Value::UBigInt(row));
@@ -249,7 +365,7 @@ pub fn plan(
         format!(" WHERE {}", predicates.join(" AND "))
     };
     let sql = format!(
-        "SELECT {} FROM read_parquet([{}], union_by_name=false, hive_partitioning=false, filename=true, file_row_number=true){where_sql} LIMIT {limit}",
+        "SELECT {} FROM read_parquet([{}], union_by_name=false, hive_partitioning=false, filename=true, file_row_number=true){where_sql} ORDER BY {object_order}, file_row_number LIMIT {limit}",
         columns
             .iter()
             .map(|c| quote(c))
@@ -259,12 +375,16 @@ pub fn plan(
         vec!["?"; files.len()].join(",")
     );
     Ok(Plan {
+        bytes_selected: bytes,
+        files_pruned,
+        order_sql: object_order,
         bson,
         _materialized: materialized,
         sql,
         values,
         files,
-        fingerprint: id(&serde_json::to_string(request)?),
+        fingerprint,
+        snapshot,
     })
 }
 pub fn connection(q: &Query, temp: &std::path::Path) -> Result<Connection> {
@@ -361,19 +481,24 @@ pub async fn execute_with_permit<T: Send + 'static>(
 }
 pub fn search(connection: Connection, p: Plan, limit: usize) -> Result<Results> {
     // Close DuckDB's file handles before removing owned inputs, including on error.
-    let _materialized = p._materialized;
+    let _materialized = &p._materialized;
     let c = connection;
     if p.files.is_empty() {
         return Ok(Results {
+            bytes_selected: p.bytes_selected,
+            files_pruned: p.files_pruned,
             records: vec![],
             truncated: false,
             files_selected: 0,
             fingerprint: p.fingerprint,
+            next_cursor: None,
+            snapshot: p.snapshot,
+            effective_limit: limit,
         });
     }
     let mut stmt = c.prepare(&format!(
-        "SELECT to_json(t), filename, file_row_number FROM ({}) t",
-        p.sql
+        "SELECT to_json(t), filename, file_row_number FROM ({}) t ORDER BY {}, file_row_number",
+        p.sql, p.order_sql
     ))?;
     let mut rows = stmt.query(params_from_iter(p.values.iter()))?;
     let mut records = vec![];
@@ -405,11 +530,24 @@ pub fn search(connection: Connection, p: Plan, limit: usize) -> Result<Results> 
     }
     let truncated = records.len() > limit;
     records.truncate(limit);
+    let next_cursor = if truncated {
+        records
+            .last()
+            .map(|r| p.cursor(&r.object_id, r.row))
+            .transpose()?
+    } else {
+        None
+    };
     Ok(Results {
+        bytes_selected: p.bytes_selected,
+        files_pruned: p.files_pruned,
         records,
         truncated,
         files_selected: p.files.len(),
         fingerprint: p.fingerprint,
+        next_cursor,
+        snapshot: p.snapshot,
+        effective_limit: limit,
     })
 }
 
@@ -439,6 +577,20 @@ fn excluded(object: &crate::catalog::Object, filter: &Filter) -> bool {
     let Some(range) = object.ranges.get(&filter.column) else {
         return false;
     };
+    if range.kind == "utf8" {
+        // Only binary UTF-8 equality/IN comparisons; no numeric coercion,
+        // prefix guesses, or locale-dependent order assumptions.
+        if !["=", "IN"].contains(&filter.op.to_ascii_uppercase().as_str())
+            || filter.values.is_empty()
+        {
+            return false;
+        }
+        return filter.values.iter().all(|value| {
+            value.as_str().is_some_and(|value| {
+                value.as_bytes() < range.min.as_bytes() || value.as_bytes() > range.max.as_bytes()
+            })
+        });
+    }
     let (Ok(min), Ok(max)) = (range.min.parse::<i128>(), range.max.parse::<i128>()) else {
         return false;
     };
