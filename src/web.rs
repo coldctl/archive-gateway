@@ -49,6 +49,8 @@ enum DownloadTarget {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Job {
+    #[serde(default)]
+    authorization: Option<String>,
     id: String,
     owner: String,
     dataset_id: String,
@@ -122,12 +124,26 @@ async fn dataset(app: &App, p: &Principal, id: &str) -> Api<Dataset> {
         .await
         .map_err(|e| internal(e.into()))?
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "dataset not found"))?;
-    if !p.allows(&d.tenant) {
-        return Err(ApiError(StatusCode::NOT_FOUND, "dataset not found"));
-    }
-    Ok(d)
+    p.view(d)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "dataset not found"))
 }
 async fn authenticate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    if app
+        .auth
+        .oidc
+        .as_ref()
+        .and_then(|o| o.authenticate(request.headers()))
+        .is_some()
+        && !request.headers().contains_key("authorization")
+        && request.method() != axum::http::Method::GET
+        && !app
+            .auth
+            .oidc
+            .as_ref()
+            .is_some_and(|o| o.same_origin(request.headers()))
+    {
+        return ApiError(StatusCode::FORBIDDEN, "same-origin request required").into_response();
+    }
     let Some(p) = app.auth.authenticate(request.headers()) else {
         return ApiError(StatusCode::UNAUTHORIZED, "bearer credential required").into_response();
     };
@@ -159,6 +175,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/admin/catalog/refresh", post(refresh))
         .route_layer(middleware::from_fn_with_state(app.clone(), authenticate));
     Router::new().merge(api)
+        .route("/auth/login", get(login))
+        .route("/auth/callback", get(login_callback))
+        .route("/auth/session", get(login_session))
+        .route("/auth/logout", post(logout))
         .route("/download/{ticket}", get(use_ticket))
         .route("/", get(|| async { Html(include_str!("ui.html")) }))
         .route("/health", get(|| async { Json(serde_json::json!({"status":"healthy"})) }))
@@ -176,7 +196,13 @@ pub async fn serve(
     storage: Arc<dyn ArchiveStorage>,
     catalog: Arc<Catalog>,
 ) -> Result<()> {
-    let auth = Auth::new(&config.users)?;
+    let auth = Auth::configured(&config).await?;
+    if config.trust.is_some() {
+        let storage = storage.clone();
+        let catalog = catalog.clone();
+        tokio::task::spawn_blocking(move || catalog.refresh_with_layout(storage.as_ref(), None))
+            .await??;
+    }
     let monitor = crate::monitoring::Monitor::open(
         &config.state_dir.join("monitoring.sqlite"),
         "gateway",
@@ -227,6 +253,28 @@ pub async fn serve(
         tickets: Mutex::new(HashMap::new()),
     });
     let alerts = Arc::downgrade(&app);
+    if app.config.trust.is_some() {
+        let refresh = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let Some(app) = refresh.upgrade() else {
+                    break;
+                };
+                let Ok(permit) = app.workers.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let result = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    app.catalog.refresh_with_layout(app.storage.as_ref(), None)
+                })
+                .await;
+                if !matches!(result, Ok(Ok(_))) {
+                    tracing::warn!("automatic catalog refresh failed");
+                }
+            }
+        });
+    }
     tokio::spawn(async move {
         loop {
             let Some(app) = alerts.upgrade() else {
@@ -268,6 +316,95 @@ pub async fn serve(
         .await?;
     Ok(())
 }
+
+async fn login(State(app): State<Arc<App>>) -> Api<Response> {
+    let oidc = app
+        .auth
+        .oidc
+        .as_ref()
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "SSO is not configured"))?;
+    let (location, cookie) = oidc
+        .start()
+        .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "login unavailable"))?;
+    let mut response = axum::response::Redirect::to(&location).into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        cookie
+            .parse()
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "login unavailable"))?,
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    Ok(response)
+}
+#[derive(Deserialize)]
+struct Callback {
+    state: String,
+    code: String,
+}
+async fn login_callback(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    axum::extract::Query(callback): axum::extract::Query<Callback>,
+) -> Api<Response> {
+    let oidc = app
+        .auth
+        .oidc
+        .as_ref()
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "SSO is not configured"))?;
+    let cookie = oidc
+        .complete(&headers, &callback.state, &callback.code)
+        .await
+        .map_err(|_| ApiError(StatusCode::UNAUTHORIZED, "login rejected or expired"))?;
+    let mut response = axum::response::Redirect::to("/").into_response();
+    response
+        .headers_mut()
+        .append(header::SET_COOKIE, cookie.parse().unwrap());
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        oidc.cookie_header("coldctl_login", "", 0).parse().unwrap(),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    Ok(response)
+}
+async fn login_session(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let mut response = Json(serde_json::json!({"enabled":app.auth.oidc.is_some(),"authenticated":app.auth.oidc.as_ref().and_then(|o|o.authenticate(&headers)).is_some()})).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    response
+}
+async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Api<Response> {
+    let oidc = app
+        .auth
+        .oidc
+        .as_ref()
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "SSO is not configured"))?;
+    if !oidc.same_origin(&headers) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "same-origin request required",
+        ));
+    }
+    if let Some(p) = oidc.authenticate(&headers) {
+        app.tickets
+            .lock()
+            .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "logout unavailable"))?
+            .retain(|_, (_, owner, _)| owner.name != p.name);
+    }
+    oidc.logout(&headers);
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        oidc.cookie_header("coldctl_session", "", 0)
+            .parse()
+            .unwrap(),
+    );
+    Ok(response)
+}
 async fn download_ticket(
     State(app): State<Arc<App>>,
     Extension(p): Extension<Principal>,
@@ -285,7 +422,11 @@ async fn download_ticket(
             object_id,
         } => {
             let d = dataset(&app, &p, dataset_id).await?;
-            if !d.objects.iter().any(|o| &o.id == object_id) {
+            if !d
+                .objects
+                .iter()
+                .any(|o| &o.id == object_id && o.original_download_allowed)
+            {
                 return Err(ApiError(StatusCode::NOT_FOUND, "archive not found"));
             }
         }
@@ -360,7 +501,7 @@ async fn datasets(
     Ok(Json(
         serde_json::to_value(
             list.into_iter()
-                .filter(|d| p.allows(&d.tenant))
+                .filter_map(|d| p.view(d))
                 .map(|mut d| {
                     d.objects.clear();
                     d
@@ -505,7 +646,7 @@ async fn jobs(
         .datasets()
         .map_err(internal)?
         .into_iter()
-        .filter(|d| p.allows(&d.tenant))
+        .filter_map(|d| p.view(d))
         .map(|d| d.id)
         .collect();
     Ok(Json(
@@ -537,7 +678,17 @@ async fn get_job(app: &App, p: &Principal, id: &str) -> Api<Job> {
     {
         return Err(ApiError(StatusCode::NOT_FOUND, "export not found"));
     }
-    dataset(app, p, &job.dataset_id).await?;
+    let view = dataset(app, p, &job.dataset_id).await?;
+    let authorization =
+        crate::catalog::id(&serde_json::to_string(&view.schema).map_err(|e| internal(e.into()))?);
+    if job
+        .authorization
+        .as_ref()
+        .is_some_and(|saved| saved != &authorization)
+        || (job.authorization.is_none() && p.grants.is_some())
+    {
+        return Err(ApiError(StatusCode::NOT_FOUND, "export not found"));
+    }
     Ok(job)
 }
 async fn job(
@@ -603,6 +754,9 @@ async fn create_export(
     .map_err(|e| internal(e.into()))?
     .map_err(bad)?;
     let job = Job {
+        authorization: Some(crate::catalog::id(
+            &serde_json::to_string(&d.schema).map_err(|e| internal(e.into()))?,
+        )),
         id: uuid::Uuid::new_v4().to_string(),
         owner: p.name.clone(),
         dataset_id: d.id.clone(),
@@ -920,6 +1074,13 @@ async fn archive_download(
     Extension(p): Extension<Principal>,
     Path((id, object)): Path<(String, String)>,
 ) -> Api<Response> {
+    let full = app
+        .catalog
+        .dataset(&id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "archive not found"))?;
+    if !p.original_allowed(&full, &object) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "archive not found"));
+    }
     let d = dataset(&app, &p, &id).await?;
     let obj = d
         .objects

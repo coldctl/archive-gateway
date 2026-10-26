@@ -14,6 +14,8 @@ pub struct Column {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Object {
+    #[serde(default = "download_allowed")]
+    pub original_download_allowed: bool,
     #[serde(default)]
     pub metadata_version: u8,
     pub id: String,
@@ -23,6 +25,9 @@ pub struct Object {
     pub schema: Vec<Column>,
     #[serde(default)]
     pub ranges: BTreeMap<String, Range>,
+}
+fn download_allowed() -> bool {
+    true
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Range {
@@ -159,7 +164,9 @@ impl Catalog {
             vec![]
         };
         let mut datasets: BTreeMap<String, Dataset> = BTreeMap::new();
+        let mut rejected = std::collections::BTreeSet::new();
         for stored in storage.discover()? {
+            let signed = stored.provenance.clone();
             let parts: Vec<_> = stored.key.split('/').collect();
             let mapping = mappings
                 .iter()
@@ -170,7 +177,13 @@ impl Catalog {
                             .starts_with(&format!("{}/", m.prefix.trim_end_matches('/')))
                 })
                 .max_by_key(|m| m.prefix.len());
-            let (tenant, name, source) = if let Some(m) = mapping {
+            let (tenant, name, source) = if let Some(p) = &signed {
+                (
+                    p.tenant.clone(),
+                    p.dataset.clone(),
+                    format!("signed:{}", p.binding),
+                )
+            } else if let Some(m) = mapping {
                 (m.tenant.clone(), m.name.clone(), m.source.clone())
             } else {
                 ensure!(
@@ -187,7 +200,6 @@ impl Catalog {
                 !tenant.is_empty() && !name.is_empty(),
                 "empty dataset identity"
             );
-            let key = id(&serde_json::to_string(&(&tenant, &name))?);
             let object = match old.get(&stored.key) {
                 Some(o)
                     if o.metadata_version == 1
@@ -196,9 +208,24 @@ impl Catalog {
                         && o.stored.sha256 == stored.sha256
                         && o.stored.rows == stored.rows =>
                 {
-                    o.clone()
+                    let mut cached = o.clone();
+                    cached.stored = stored;
+                    cached
                 }
-                _ => metadata(storage, stored)?,
+                _ => match metadata(storage, stored) {
+                    Ok(o) => o,
+                    Err(_) if signed.is_some() => {
+                        rejected.insert((tenant.clone(), name.clone()));
+                        tracing::warn!("signed dataset metadata rejected");
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                },
+            };
+            let key = if signed.is_some() {
+                id(&serde_json::to_string(&(&tenant, &name, &object.schema))?)
+            } else {
+                id(&serde_json::to_string(&(&tenant, &name))?)
             };
             let dataset = datasets.entry(key.clone()).or_insert_with(|| Dataset {
                 id: key,
@@ -222,6 +249,7 @@ impl Catalog {
             dataset.size_bytes += object.stored.size;
             dataset.objects.push(object);
         }
+        datasets.retain(|_, d| !rejected.contains(&(d.tenant.clone(), d.name.clone())));
         for d in datasets.values_mut() {
             let column = d
                 .schema
@@ -492,6 +520,7 @@ fn metadata(storage: &dyn ArchiveStorage, stored: StoredObject) -> Result<Object
         .filter_map(|p| p.split_once('=').map(|(k, v)| (k.into(), v.into())))
         .collect();
     Ok(Object {
+        original_download_allowed: true,
         metadata_version: 1,
         id: id(&format!(
             "{}:{}:{}",

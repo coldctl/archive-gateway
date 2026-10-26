@@ -1,0 +1,24 @@
+{
+  "realm": "coldctl-test",
+  "enabled": true,
+  "registrationAllowed": false,
+  "clients": [{
+    "clientId": "coldctl-gateway",
+    "secret": "disposable-keycloak-test-secret",
+    "publicClient": false,
+    "standardFlowEnabled": true,
+    "directAccessGrantsEnabled": false,
+    "redirectUris": ["http://127.0.0.1:18880/auth/callback"],
+    "attributes": {"pkce.code.challenge.method": "S256"}
+  }],
+  "users": [{
+    "id": "8aa1b7a3-f110-4a5a-8b1a-20956659bc71",
+    "username": "archive-reader",
+    "enabled": true,
+    "emailVerified": true,
+    "email": "reader@example.invalid",
+    "firstName": "Archive",
+    "lastName": "Reader",
+    "credentials": [{"type": "password", "value": "disposable-reader-password", "temporary": false}]
+  }]
+}

@@ -18,6 +18,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Generate an Ed25519 enrollment key. Output contains a secret seed; store it securely.
+    SigningKey,
     Serve {
         #[arg(long)]
         listen: Option<String>,
@@ -48,6 +50,21 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse();
+    if matches!(cli.command, Command::SigningKey) {
+        use base64::Engine;
+        use ring::{rand::SecureRandom, signature::KeyPair};
+        let mut seed = [0; 32];
+        ring::rand::SystemRandom::new()
+            .fill(&mut seed)
+            .map_err(|_| anyhow::anyhow!("randomness unavailable"))?;
+        let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed)
+            .map_err(|_| anyhow::anyhow!("key generation failed"))?;
+        println!(
+            "{}",
+            serde_json::json!({"seed":base64::engine::general_purpose::STANDARD.encode(seed),"public_key":base64::engine::general_purpose::STANDARD.encode(key.public_key().as_ref())})
+        );
+        return Ok(());
+    }
     if matches!(cli.command, Command::Version) {
         println!("coldctl-archive {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -71,18 +88,26 @@ async fn main() -> Result<()> {
     }
     c.validate()?;
     if matches!(cli.command, Command::Config { .. }) {
-        auth::Auth::new(&c.users)?;
+        auth::Auth::configured(&c).await?;
         c.alerts.check()?;
         println!("configuration valid");
         return Ok(());
     }
     std::fs::create_dir_all(&c.state_dir)?;
     let storage: Arc<dyn ArchiveStorage> = match &c.remote {
-        Some(remote) => Arc::new(coldctl_archive::remote::RemoteStorage::new(
-            remote.clone(),
-            &c.state_dir,
-        )?),
-        None => Arc::new(storage::LocalStorage::new(&c.storage)?),
+        Some(remote) => {
+            let mut storage =
+                coldctl_archive::remote::RemoteStorage::new(remote.clone(), &c.state_dir)?;
+            storage.trust = c.trust.clone();
+            Arc::new(storage)
+        }
+        None => match &c.trust {
+            Some(trust) => Arc::new(coldctl_archive::trust::SignedLocal::new(
+                &c.storage,
+                trust.clone(),
+            )?),
+            None => Arc::new(storage::LocalStorage::new(&c.storage)?),
+        },
     };
     let catalog = Arc::new(catalog::Catalog::open(&c.state_dir.join("catalog.sqlite"))?);
     if let Some(remote) = &c.remote {

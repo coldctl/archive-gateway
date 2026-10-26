@@ -5,7 +5,48 @@ bundled DuckDB for Parquet queries from local storage, S3 or Azure Blob, and a s
 catalog. It has no dependency on the agent's workspace or operational database.
 The architecture and implementation sequence are in [DESIGN.md](DESIGN.md).
 
-## Run locally
+## Trusted archive access (Phase 1)
+
+Trusted mode is opt-in so existing manual-layout installations can migrate deliberately. Configure one unique binding per local root or remote bucket/container plus prefix. Never reuse a binding identifier across storage namespaces. In this mode, `layout_file` is forbidden and manifests cannot choose their tenant. Unsigned, incorrectly signed, misplaced and unavailable archives are excluded from the next catalog snapshot. Global listing/resource failures retain the previous snapshot and are reported as refresh failures.
+
+Run `coldctl-archive signing-key` in a secure terminal to generate a base64 Ed25519 seed and public key. Its output contains a secret: store the seed in the agent's secret manager and enroll only the public key in the Gateway. Set `COLDCTL_ARCHIVE_SIGNING_SEED` and `COLDCTL_ARCHIVE_BINDING` in the agent worker environment. Newly completed manifests are signed automatically. Keep the same binding/key available when resuming an interrupted job; a changed signature cannot replace an already checkpointed manifest. Existing unsigned jobs are not silently upgraded or modified.
+
+```toml
+storage = "archive"
+state_dir = ".coldctl-gateway-trusted"
+
+[trust]
+binding = "production-postgres-archive-1"
+tenant = "acme"
+public_keys = ["<base64-public-key>"]
+
+[oidc]
+issuer = "https://identity.example.com/realms/acme"
+client_id = "coldctl-gateway"
+client_secret_env = "COLDCTL_GATEWAY_OIDC_SECRET"
+redirect_uri = "https://archive.example.com/auth/callback"
+session_seconds = 3600
+
+[[oidc.subjects]]
+subject = "<provider-subject-id>"
+admin = false
+[[oidc.subjects.grants]]
+tenant = "acme"
+dataset = "<agent-policy-UUID>"
+columns = ["id", "created_at", "status"]
+```
+
+Use a confidential Keycloak client with standard authorization-code flow, exact redirect URI and S256 PKCE. Disable direct access grants. The Gateway validates discovery issuer, RS256 signatures against the configured issuer's JWKS, audience, authorized party, nonce and expiry. Identity-provider subject IDs are enrolled explicitly; token claims do not grant tenants or datasets. Endpoint origins must match the issuer. HTTPS is required except loopback development. Other providers are not yet qualified.
+
+Sessions use HttpOnly, SameSite=Lax cookies (Secure on HTTPS), expire at the earlier of ID-token expiry and the configured limit, and disappear on Gateway restart. Cookie-authenticated writes require a matching Origin. Logout revokes the session and its outstanding download tickets. There are no browser refresh tokens. Grant changes require restart and fresh login. Optional bearer users must also specify explicit `grants` in trusted mode; legacy `tenants` alone cannot authorize trusted data.
+
+Serving refreshes the signed catalog at startup and every 60 seconds when a worker permit is available. A policy UUID is the stable dataset identity. Schema versions have separate catalog IDs but retain grants by policy UUID. Columns are exact allowlists: new fields stay hidden. Search/filter validation, schema metadata, records, CSV/JSONL/Parquet exports and downloads use those grants. Original Parquet downloads require every column in that file. Export artifacts are bound to the authorization schema and are refused after a grant change. Administrators do not bypass data grants.
+
+Each object's provenance includes job ID, binding, signed manifest digest and export-start time. These are archived versions, not current source state. Invalid signed archives are excluded on refresh; a metadata failure excludes the affected dataset, while healthy datasets remain available. Local signed reads verify a private copied object against its receipt; remote reads retain the existing bounded SHA-256 materialization. Keep old public keys enrolled while their archives must remain readable; removing a key excludes those archives on the next refresh.
+
+For the disposable provider test, import `tests/keycloak-realm.json` into Keycloak 26.4.7 on loopback port 18881, set `COLDCTL_TEST_KEYCLOAK=http://127.0.0.1:18881/realms/coldctl-test` and `COLDCTL_TEST_OIDC_SECRET=disposable-keycloak-test-secret`, then run `cargo test --locked keycloak_authorization_code -- --ignored`. The realm's credentials are test fixtures only.
+
+## Legacy local setup
 
 Building requires Rust and a C++ compiler for bundled DuckDB/SQLite (MSVC build
 tools on Windows). Build dependencies need registry access; deployed servers

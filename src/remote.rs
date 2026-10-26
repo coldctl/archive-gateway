@@ -377,6 +377,7 @@ pub(crate) struct CachedObject {
     _lease: Lease,
 }
 pub struct RemoteStorage {
+    pub trust: Option<crate::trust::Trust>,
     runtime: Option<tokio::runtime::Runtime>,
     store: Mutex<Option<Arc<dyn ObjectStore>>>,
     cache: Mutex<VecDeque<Arc<CachedObject>>>,
@@ -405,6 +406,7 @@ impl RemoteStorage {
             std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
         }
         Ok(Self {
+            trust: None,
             runtime: Some(
                 tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
@@ -475,10 +477,10 @@ struct Receipt {
     bytes: u64,
     sha256: String,
 }
-fn parse_manifest(
+pub(crate) fn parse_manifest(
     bytes: &[u8],
     relative: &str,
-    config: &RemoteConfig,
+    limits: &Limits,
 ) -> Result<Vec<StoredObject>> {
     let manifest: Manifest =
         serde_json::from_slice(bytes).map_err(|_| anyhow!("invalid archive manifest"))?;
@@ -487,7 +489,7 @@ fn parse_manifest(
             && uuid::Uuid::parse_str(&manifest.job_id).is_ok()
             && relative == format!("{}/manifest.json", manifest.job_id)
             && manifest.rows >= 0
-            && manifest.objects.len() <= config.limits.max_objects,
+            && manifest.objects.len() <= limits.max_objects,
         "invalid or unsupported archive manifest"
     );
     let mut keys = BTreeSet::new();
@@ -501,7 +503,7 @@ fn parse_manifest(
                 && receipt.key.split('/').count() == 2
                 && receipt.key.ends_with(".parquet")
                 && receipt.bytes > 0
-                && receipt.bytes <= config.limits.max_object_bytes
+                && receipt.bytes <= limits.max_object_bytes
                 && entry.rows >= 0
                 && receipt.sha256.len() == 64
                 && receipt
@@ -515,6 +517,7 @@ fn parse_manifest(
             .checked_add(entry.rows)
             .ok_or_else(|| anyhow!("manifest row overflow"))?;
         result.push(StoredObject {
+            provenance: None,
             key: receipt.key,
             size: receipt.bytes,
             modified: format!("sha256:{}:rows:{}", receipt.sha256, entry.rows),
@@ -572,6 +575,12 @@ impl ArchiveStorage for RemoteStorage {
                                     .ok_or_else(|| anyhow!("listing escaped configured prefix"))?
                             };
                             if relative.ends_with("/manifest.json") {
+                                if self.trust.is_some()
+                                    && meta.size > self.config.limits.max_manifest_bytes
+                                {
+                                    tracing::warn!("oversized signed manifest rejected");
+                                    continue;
+                                }
                                 ensure!(
                                     meta.size <= self.config.limits.max_manifest_bytes
                                         && manifests.len() < self.config.limits.max_manifests,
@@ -583,33 +592,68 @@ impl ArchiveStorage for RemoteStorage {
                         let mut objects = vec![];
                         let mut keys = BTreeSet::new();
                         for (relative, meta) in manifests {
-                            let response = store
-                                .get_opts(
-                                    &meta.location,
-                                    GetOptions {
-                                        if_match: meta.e_tag,
-                                        ..Default::default()
-                                    },
-                                )
-                                .await
-                                .map_err(remote_error)?;
-                            ensure!(
-                                response.meta.size == meta.size,
-                                "manifest changed during discovery"
-                            );
-                            let mut stream = response.into_stream();
-                            let mut bytes = Vec::new();
-                            while let Some(chunk) = stream.next().await {
-                                let chunk = chunk.map_err(remote_error)?;
+                            let fetched = async {
+                                let response = store
+                                    .get_opts(
+                                        &meta.location,
+                                        GetOptions {
+                                            if_match: meta.e_tag,
+                                            ..Default::default()
+                                        },
+                                    )
+                                    .await
+                                    .map_err(remote_error)?;
                                 ensure!(
-                                    (bytes.len() as u64) + (chunk.len() as u64)
-                                        <= self.config.limits.max_manifest_bytes,
-                                    "manifest exceeds size limit"
+                                    response.meta.size == meta.size,
+                                    "manifest changed during discovery"
                                 );
-                                bytes.extend_from_slice(&chunk);
+                                let mut stream = response.into_stream();
+                                let mut bytes = Vec::new();
+                                while let Some(chunk) = stream.next().await {
+                                    let chunk = chunk.map_err(remote_error)?;
+                                    ensure!(
+                                        (bytes.len() as u64) + (chunk.len() as u64)
+                                            <= self.config.limits.max_manifest_bytes,
+                                        "manifest exceeds size limit"
+                                    );
+                                    bytes.extend_from_slice(&chunk);
+                                }
+                                ensure!(
+                                    bytes.len() as u64 == meta.size,
+                                    "manifest length mismatch"
+                                );
+                                Ok::<_, anyhow::Error>(bytes)
                             }
-                            ensure!(bytes.len() as u64 == meta.size, "manifest length mismatch");
-                            for object in parse_manifest(&bytes, &relative, &self.config)? {
+                            .await;
+                            let bytes = match fetched {
+                                Ok(bytes) => bytes,
+                                Err(_) if self.trust.is_some() => {
+                                    tracing::warn!("signed archive unavailable during refresh");
+                                    continue;
+                                }
+                                Err(error) => return Err(error),
+                            };
+                            let provenance = match &self.trust {
+                                Some(trust) => match trust.verify(&bytes) {
+                                    Ok(p) => Some(p),
+                                    Err(_) => {
+                                        tracing::warn!("untrusted archive rejected");
+                                        continue;
+                                    }
+                                },
+                                None => None,
+                            };
+                            let parsed =
+                                match parse_manifest(&bytes, &relative, &self.config.limits) {
+                                    Ok(objects) => objects,
+                                    Err(_) if self.trust.is_some() => {
+                                        tracing::warn!("invalid signed archive rejected");
+                                        continue;
+                                    }
+                                    Err(error) => return Err(error),
+                                };
+                            for mut object in parsed {
+                                object.provenance = provenance.clone();
                                 ensure!(
                                     objects.len() < self.config.limits.max_objects
                                         && keys.insert(object.key.clone()),
@@ -863,6 +907,7 @@ pub(crate) mod tests {
     }
     fn put_memory(storage: &RemoteStorage, key: &str, bytes: Vec<u8>) -> StoredObject {
         let object = StoredObject {
+            provenance: None,
             key: key.into(),
             size: bytes.len() as u64,
             modified: String::new(),
@@ -881,6 +926,38 @@ pub(crate) mod tests {
             })
             .unwrap();
         object
+    }
+    #[test]
+    fn trusted_remote_discovery_isolates_tampered_and_misplaced_manifests() {
+        let mut storage = memory();
+        let dataset = uuid::Uuid::new_v4().to_string();
+        for index in 0..3 {
+            let job = uuid::Uuid::new_v4().to_string();
+            let key = format!("{job}/batch-00000001.parquet");
+            let receipt = put_memory(&storage, &key, vec![1; 32]);
+            let (trust, bytes) = crate::trust::tests::signed(json!({
+                "format_version":2, "job_id":job, "plan":{"policy":{"id":dataset}},
+                "rows":1, "objects":[{"object":{"key":key,"bytes":32,"sha256":receipt.sha256},"rows":1}]
+            }));
+            storage.trust = Some(trust);
+            let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if index == 1 {
+                manifest["rows"] = 9.into();
+            }
+            let location = if index == 2 {
+                format!("{}/manifest.json", uuid::Uuid::new_v4())
+            } else {
+                format!("{job}/manifest.json")
+            };
+            put_memory(&storage, &location, serde_json::to_vec(&manifest).unwrap());
+        }
+        let objects = storage.discover().unwrap();
+        assert_eq!(objects.len(), 1);
+        let provenance = objects[0].provenance.as_ref().unwrap();
+        assert_eq!(provenance.tenant, "administrator-owned");
+        assert_eq!(provenance.dataset, dataset);
+        let materialized = storage.materialize(&objects[0]).unwrap();
+        assert_eq!(std::fs::read(&materialized.path).unwrap(), vec![1; 32]);
     }
     #[test]
     fn parallel_preparation_preserves_order_and_rejects_corruption() {
@@ -1042,7 +1119,7 @@ pub(crate) mod tests {
             "objects":[{"object":{"key":key,"bytes":7,"sha256":"a".repeat(64)},"rows":1}]});
         let location = format!("{job}/manifest.json");
         let parse = |m: &serde_json::Value| {
-            parse_manifest(&serde_json::to_vec(m).unwrap(), &location, &config)
+            parse_manifest(&serde_json::to_vec(m).unwrap(), &location, &config.limits)
         };
         assert!(parse(&manifest).is_ok()); // Embedded destinations never affect the configured namespace.
         for key in [

@@ -12,6 +12,8 @@ pub struct Config {
     pub server: Server,
     pub query: Query,
     pub users: Vec<User>,
+    pub trust: Option<crate::trust::Trust>,
+    pub oidc: Option<crate::oidc::OidcConfig>,
     pub alerts: crate::monitoring::AlertConfig,
 }
 #[derive(Clone, Deserialize)]
@@ -39,6 +41,8 @@ pub struct User {
     pub tenants: Vec<String>,
     #[serde(default)]
     pub admin: bool,
+    #[serde(default)]
+    pub grants: Option<Vec<crate::auth::Grant>>,
 }
 impl Default for Server {
     fn default() -> Self {
@@ -71,12 +75,17 @@ impl Default for Config {
             server: Server::default(),
             query: Query::default(),
             users: vec![],
+            trust: None,
+            oidc: None,
             alerts: Default::default(),
         }
     }
 }
 impl Config {
     pub fn layout(&self) -> Option<PathBuf> {
+        if self.trust.is_some() {
+            return None;
+        }
         self.layout_file.clone().or_else(|| {
             let path = self.storage.join("gateway-layout.json");
             (self.remote.is_none() && path.exists()).then_some(path)
@@ -90,6 +99,20 @@ impl Config {
         Ok(config)
     }
     pub fn validate(&self) -> Result<()> {
+        if let Some(oidc) = &self.oidc {
+            oidc.validate()?;
+        }
+        if let Some(trust) = &self.trust {
+            trust.validate()?;
+            ensure!(
+                self.layout_file.is_none(),
+                "trusted discovery cannot use a layout mapping"
+            );
+            ensure!(
+                self.users.iter().all(|u| u.grants.is_some()),
+                "trusted mode requires explicit dataset and column grants for every user"
+            );
+        }
         self.alerts.validate()?;
         self.server.listen.parse::<std::net::SocketAddr>()?;
         let q = &self.query;
@@ -129,7 +152,7 @@ impl Config {
         if let Some(remote) = &self.remote {
             remote.validate()?;
             ensure!(
-                self.layout_file.as_ref().is_some_and(|p| p.is_file()),
+                self.trust.is_some() || self.layout_file.as_ref().is_some_and(|p| p.is_file()),
                 "remote storage requires a trusted local layout_file"
             );
             return Ok(());

@@ -1,5 +1,17 @@
 # Archive gateway V1
 
+## Phase 1 trusted access
+
+The optional `trust` configuration replaces manual mapping with administrator-owned namespace bindings. It pins a tenant and a set of Ed25519 public keys. The agent signs the entire manifest, including the policy UUID and export-start timestamp. The Gateway verifies before cataloging and ignores any tenant claims in the payload. Legacy mode remains available for explicit migration; it does not provide signed provenance.
+
+Signature v1 removes the top-level `gateway_signature`, recursively sorts JSON object keys, serializes compact UTF-8 JSON using serde_json number/string encoding, and hashes those bytes with SHA-256. The signed message is the compact JSON array `["coldctl-manifest-v1", binding, lowercase_sha256]`. The signature envelope contains only `version`, `binding`, `public_key` and `signature`; key and signature use standard base64. Both repositories check an independently generated fixed test vector. This is a versioned encoding contract, not a claim of RFC 8785 compatibility. Manifests are bounded to 8 MiB.
+
+Signed datasets are grouped by administrator tenant, policy UUID and exact Parquet schema. Grants remain keyed by tenant/policy UUID and exact column names across schema versions. Authorization produces a restricted dataset view before query planning. It removes hidden schema, partitions and ranges, refuses filters/projections on hidden columns, and denies raw-file downloads unless the complete file schema is granted. Export downloads recheck the authorization schema. Explicit data grants apply to administrators too.
+
+OIDC uses a confidential authorization-code client with S256 PKCE, a browser-bound one-time state cookie, nonce, strict issuer/audience/authorized-party/RS256 checks, and server-side bounded sessions. Exact provider subject IDs map to local grants. The first provider fixture is Keycloak. Session cookies never contain ID/access tokens; cookie-authenticated writes require same-origin requests. See README for enrollment, migration and deployment settings.
+
+## Legacy architecture
+
 The existing workspace contains a CLI, archive orchestration, local Parquet
 writer, and control-plane client. The gateway is a separate Rust project and
 binary; it does not migrate the agent's state or modify archive files.

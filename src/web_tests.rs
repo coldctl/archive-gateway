@@ -6,6 +6,279 @@ use tower::ServiceExt;
 
 const TOKEN: &str = "test-token-with-at-least-32-characters";
 
+#[test]
+fn dataset_grants_do_not_cross_datasets_tenants_or_session_expiry() {
+    let f = fixture();
+    let mut p = Principal {
+        name: "reader".into(),
+        tenants: vec!["demo".into()],
+        admin: true,
+        expires_at: None,
+        grants: Some(vec![crate::auth::Grant {
+            tenant: f.d.tenant.clone(),
+            dataset: f.d.name.clone(),
+            columns: vec!["id".into()],
+        }]),
+    };
+    assert!(p.view(f.d.clone()).is_some());
+    let mut other = f.d.clone();
+    other.name.push_str("-other");
+    assert!(p.view(other).is_none());
+    let mut other = f.d.clone();
+    other.tenant.push_str("-other");
+    assert!(p.view(other).is_none());
+    p.expires_at = Some(chrono::Utc::now().timestamp() - 1);
+    assert!(p.view(f.d.clone()).is_none());
+    assert!(!p.original_allowed(&f.d, &f.d.objects[0].id));
+}
+
+#[test]
+fn signed_catalog_discovers_schema_versions_and_isolates_rejected_archives() {
+    use crate::storage::ArchiveStorage;
+    use sha2::{Digest, Sha256};
+    let f = fixture();
+    let dataset = uuid::Uuid::new_v4().to_string();
+    let mut trust = None;
+    let mut manifests = vec![];
+    for version in 0..3 {
+        let job = uuid::Uuid::new_v4().to_string();
+        let dir = f.app.config.storage.join(&job);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("batch-00000001.parquet");
+        let connection = duckdb::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!(
+                "COPY (SELECT 1::BIGINT AS id{}) TO '{}' (FORMAT PARQUET)",
+                if version == 1 {
+                    ", 'private' AS new_secret"
+                } else {
+                    ""
+                },
+                path.to_string_lossy().replace('\'', "''")
+            ))
+            .unwrap();
+        let data = std::fs::read(path).unwrap();
+        let (binding, mut bytes) = crate::trust::tests::signed(
+            json!({"format_version":2,"job_id":job,"plan":{"policy":{"id":dataset}},"rows":1,"objects":[{"object":{"key":format!("{job}/batch-00000001.parquet"),"bytes":data.len(),"sha256":format!("{:x}",Sha256::digest(data))},"rows":1}]}),
+        );
+        if version == 2 {
+            let mut bad: Value = serde_json::from_slice(&bytes).unwrap();
+            bad["rows"] = 7.into();
+            bytes = serde_json::to_vec(&bad).unwrap();
+        }
+        let manifest = dir.join("manifest.json");
+        std::fs::write(&manifest, bytes).unwrap();
+        manifests.push(manifest);
+        trust = Some(binding);
+    }
+    let storage = crate::trust::SignedLocal::new(&f.app.config.storage, trust.unwrap()).unwrap();
+    assert_eq!(storage.discover().unwrap().len(), 2);
+    f.app.catalog.refresh_with_layout(&storage, None).unwrap();
+    let versions = f.app.catalog.datasets().unwrap();
+    assert_eq!(versions.len(), 2);
+    let principal = Principal {
+        name: "reader".into(),
+        tenants: vec![],
+        admin: false,
+        expires_at: None,
+        grants: Some(vec![crate::auth::Grant {
+            tenant: "administrator-owned".into(),
+            dataset: dataset.clone(),
+            columns: vec!["id".into()],
+        }]),
+    };
+    for version in versions {
+        assert_eq!(version.name, dataset);
+        assert_eq!(principal.view(version.clone()).unwrap().schema.len(), 1);
+        assert_eq!(
+            principal.original_allowed(&version, &version.objects[0].id),
+            version.schema.len() == 1
+        );
+    }
+    std::fs::write(&manifests[0], b"tampered").unwrap();
+    assert_eq!(
+        f.app.catalog.refresh_with_layout(&storage, None).unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn column_grants_cover_schema_search_record_exports_and_originals() {
+    let mut f = fixture();
+    Arc::get_mut(&mut f.app).unwrap().auth = Auth::testing(
+        TOKEN,
+        Principal {
+            name: "restricted".into(),
+            tenants: vec!["demo".into()],
+            admin: true,
+            expires_at: None,
+            grants: Some(vec![crate::auth::Grant {
+                tenant: "demo".into(),
+                dataset: "events".into(),
+                columns: vec!["id".into()],
+            }]),
+        },
+    );
+    let id = &f.d.id;
+    let (_, detail) = call(&f, "GET", &format!("/api/datasets/{id}"), None, Some(TOKEN)).await;
+    assert_eq!(detail["schema"].as_array().unwrap().len(), 1);
+    assert!(!detail.to_string().contains("severity"));
+    let (_, data) = call(
+        &f,
+        "POST",
+        &format!("/api/datasets/{id}/search"),
+        Some(json!({})),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(data["records"][0]["data"].as_object().unwrap().len(), 1);
+    for body in [
+        json!({"columns":["severity"]}),
+        json!({"filters":[{"column":"severity","op":"=","values":["HIGH"]}]}),
+    ] {
+        assert_eq!(
+            call(
+                &f,
+                "POST",
+                &format!("/api/datasets/{id}/search"),
+                Some(body),
+                Some(TOKEN)
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let object = &f.d.objects[0].id;
+    assert_eq!(
+        call(
+            &f,
+            "POST",
+            "/api/downloads",
+            Some(json!({"kind":"archive","dataset_id":id,"object_id":object})),
+            Some(TOKEN)
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, record) = call(
+        &f,
+        "GET",
+        &format!("/api/datasets/{id}/records/{object}/0"),
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(record.as_object().unwrap().len(), 1);
+    assert_eq!(
+        call(
+            &f,
+            "GET",
+            &format!("/api/datasets/{id}/archives/{object}/download"),
+            None,
+            Some(TOKEN)
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &f,
+            "POST",
+            "/api/exports",
+            Some(json!({"dataset_id":id,"format":"csv","search":{"columns":["severity"]}})),
+            Some(TOKEN)
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    for format in ["csv", "jsonl", "parquet"] {
+        let (status, job) = call(
+            &f,
+            "POST",
+            "/api/exports",
+            Some(json!({"dataset_id":id,"format":format,"search":{}})),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+        let export = job["id"].as_str().unwrap();
+        for _ in 0..200 {
+            let (_, job) = call(
+                &f,
+                "GET",
+                &format!("/api/exports/{export}"),
+                None,
+                Some(TOKEN),
+            )
+            .await;
+            assert_ne!(job["status"], "FAILED");
+            if job["status"] == "READY" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let response = router(f.app.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/exports/{export}/download"))
+                    .header("authorization", format!("Bearer {TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        if format == "parquet" {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            std::io::Write::write_all(&mut file, &bytes).unwrap();
+            use parquet::file::reader::FileReader;
+            let reader = parquet::file::reader::SerializedFileReader::new(
+                std::fs::File::open(file.path()).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                reader
+                    .metadata()
+                    .file_metadata()
+                    .schema_descr()
+                    .num_columns(),
+                1
+            );
+        } else {
+            assert!(
+                !String::from_utf8(bytes.to_vec())
+                    .unwrap()
+                    .contains("severity")
+            );
+        }
+    }
+    let other = f
+        .app
+        .catalog
+        .datasets()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.tenant != "demo")
+        .unwrap();
+    assert_eq!(
+        call(
+            &f,
+            "GET",
+            &format!("/api/datasets/{}", other.id),
+            None,
+            Some(TOKEN)
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
 #[tokio::test]
 async fn file_pruning_preserves_filtered_and_paginated_results() {
     let f = fixture();
@@ -242,6 +515,8 @@ async fn monitoring_is_admin_only_and_failure_history_survives_reopening() {
             name: "admin".into(),
             tenants: vec!["demo".into()],
             admin: true,
+            grants: None,
+            expires_at: None,
         },
     );
     // A failed query remains visible after the export/request memory has gone away.
@@ -445,6 +720,8 @@ fn fixture() -> Fixture {
                 name: "tester".into(),
                 tenants: vec!["demo".into()],
                 admin: false,
+                grants: None,
+                expires_at: None,
             },
         ),
         workers: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -1120,6 +1397,7 @@ async fn remote_gateway(config: crate::remote::RemoteConfig) {
 fn interrupted_exports_are_visible_and_only_owned_files_are_cleaned() {
     let f = fixture();
     let mut job = Job {
+        authorization: None,
         id: uuid::Uuid::new_v4().to_string(),
         owner: "tester".into(),
         dataset_id: f.d.id.clone(),

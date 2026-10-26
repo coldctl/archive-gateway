@@ -1,5 +1,31 @@
 # Verification
 
+## Trusted access — 2026-10-26
+
+The agent workspace compile check passed. Its core test executable passed 96
+tests (9 environment-dependent tests ignored), including the independent Ed25519
+protocol vector shared with the Gateway. Gateway `cargo check` passed. Browser
+regressions passed for bearer and OIDC-session startup, logout, projection,
+records, exports, hidden original-download controls, provenance and mobile layout.
+The browser OIDC responses in that suite are fixtures; the real provider test is
+separate.
+
+All 42 standard Gateway tests passed (4 external-service tests ignored). These
+include signed local and remote-memory discovery, tamper/wrong-namespace rejection,
+schema versions, cross-tenant and cross-dataset grants, hidden columns on search,
+records and all export formats, original download/ticket denial, and identity-claim
+validation. The separately invoked Keycloak 26.4.7 integration test passed against
+a disposable Docker realm: authorization-code login with PKCE/nonce, callback
+browser binding, replay rejection, session expiry and logout. No real user account
+or production identity provider was used.
+
+The initial Windows sandbox build failed while replacing DuckDB's generated static
+library; the passing suite used normal Windows permissions. Strict Clippy passed
+for all Gateway targets and agent core targets, as did Rust formatting and diff
+checks. Agent Clippy emitted sandbox hard-link fallback warnings for dependency
+cache files but completed successfully. Real AWS/Azure permissions and other OIDC
+providers remain outside this qualification.
+
 Validated on Windows x64 with Rust/MSVC on 2026-10-05. This is the independent
 archive gateway project; no agent code was changed.
 

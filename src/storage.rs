@@ -7,6 +7,8 @@ use std::{
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct StoredObject {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<crate::trust::Provenance>,
     pub key: String,
     pub size: u64,
     pub modified: String,
@@ -99,6 +101,7 @@ impl ArchiveStorage for LocalStorage {
                 .replace('\\', "/");
             let m = item.metadata()?;
             objects.push(StoredObject {
+                provenance: None,
                 key,
                 size: m.len(),
                 modified: format!("{:?}", m.modified()?),

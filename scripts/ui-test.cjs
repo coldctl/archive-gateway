@@ -11,11 +11,13 @@ fs.mkdirSync(path.join(__dirname,'../.verification'),{recursive:true});
 const html=fs.readFileSync(path.join(__dirname,'../src/ui.html'),'utf8');
 const schema=[['id','number'],['tenant_id','number'],['user_id','number'],['session_id','text'],['event_type','text'],['created_at','timestamp'],['country','text'],['is_authenticated','boolean']].map(([name,kind])=>({name,kind,data_type:kind}));
 const dataset={id:'events',name:'user_events',tenant:'boolescale',source:'PostgreSQL / boolescale_main.public.user_events',record_count:2262482,size_bytes:336068608,min_timestamp:null,max_timestamp:null,schema,objects:Array.from({length:2263},(_,i)=>({id:String(i),stored:{key:'events/year=2026/month=10/part-'+String(i).padStart(5,'0')+'.parquet'},rows:1000}))};
-let searchBody,empty=false,delay=0,exports=[],searchCalls=0;
+let searchBody,empty=false,delay=0,exports=[],searchCalls=0,oidcSession=false;
 await page.route('http://coldctl.test/**',async route=>{
 const req=route.request(),url=new URL(req.url());let data;
 if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:html});
-if(req.headers().authorization!=='Bearer test-credential')return route.fulfill({status:401,json:{error:'Invalid credential'}});
+if(url.pathname==='/auth/session')return route.fulfill({json:{enabled:true,authenticated:oidcSession}});
+if(url.pathname==='/auth/logout'){oidcSession=false;return route.fulfill({status:204});}
+if(req.headers().authorization!=='Bearer test-credential'&&!(oidcSession&&!req.headers().authorization))return route.fulfill({status:401,json:{error:'Invalid credential'}});
 if(url.pathname==='/api/datasets')data=[dataset,{...dataset,id:'audit',name:'audit_logs',source:'PostgreSQL / public.audit_logs',record_count:35000}];
 else if(url.pathname==='/api/datasets/events')data=dataset;
 else if(url.pathname.endsWith('/search')){searchCalls++;searchBody=req.postDataJSON();if(delay)await new Promise(r=>setTimeout(r,delay));data={records:empty?[]:Array.from({length:5},(_,i)=>({data:{id:i,event_type:i===0?'<script>alert(1)</script>':'page_view',country:'IN',is_authenticated:true},object_id:'0',row:i})),truncated:!empty&&!searchBody.cursor,next_cursor:!empty&&!searchBody.cursor?'page-2':null,files_selected:12}}
@@ -29,6 +31,7 @@ await route.fulfill({json:data});
 });
 await page.goto('http://coldctl.test');
 assert(await page.locator('#nav-datasets').isDisabled());
+await page.locator('#sso-login').waitFor({state:'visible'});
 await page.locator('#token').fill('wrong');await page.locator('#login-form button').click();await page.waitForFunction(()=>document.querySelector('#status').textContent==='Invalid credential');
 await page.locator('#token').fill('test-credential');await page.locator('#login-form button').click();await page.locator('#datasets').waitFor({state:'visible'});
 assert.equal(await page.locator('#dataset-rows tr').count(),2);
@@ -54,6 +57,12 @@ await page.locator('#clear-filters').click();assert(await page.locator('#filter-
 await page.locator('#export').click();await page.locator('#downloads').waitFor({state:'visible'});assert.match(await page.locator('#job-list').textContent(),/READY/);assert.match(await page.locator('#job-list').textContent(),/PARTIAL/);assert(await page.getByRole('button',{name:'Export next part'}).isVisible());
 await page.locator('#nav-search').click();await page.setViewportSize({width:390,height:844});await page.locator('#column-summary').click();assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await page.locator('#column-summary').click();await page.locator('#add-filter').click();assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await page.locator('#clear-filters').click();await page.screenshot({path:path.join(__dirname,'../.verification/explorer-mobile.png'),fullPage:true});assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
 empty=false;delay=500;await page.locator('#run-search').click();await page.locator('#logout').click();await page.waitForTimeout(700);assert(await page.locator('#login').isVisible());assert.equal(await page.locator('#result-body tr').count(),0);assert(await page.locator('#nav-search').isDisabled());
-assert.deepEqual(errors,[]);console.log('PASS: login, navigation, dataset filtering, lazy file pagination, typed filters, column projection, escaped results, record dialog, empty results, export, mobile layout, and in-flight session lock.');
+oidcSession=true;delay=0;dataset.objects[0].original_download_allowed=false;dataset.objects[0].stored.provenance={job:'signed-job',exported_at:'2026-10-26T00:00:00Z'};
+await page.reload();await page.locator('#datasets').waitFor({state:'visible'});
+await page.locator('#dataset-rows button').first().click();await page.locator('#files-details summary').click();
+assert.equal(await page.locator('#archive-files > div').first().locator('button').count(),0);
+assert.match(await page.locator('#archive-files > div').first().textContent(),/signed-job/);
+await Promise.all([page.waitForResponse(r=>new URL(r.url()).pathname==='/auth/logout'),page.locator('#logout').click()]);assert.equal(oidcSession,false);
+assert.deepEqual(errors,[]);console.log('PASS: bearer and OIDC session UI, navigation, filtering, column projection, records, exports, restricted original downloads, provenance, mobile layout, and session lock.');
 await browser.close();
 })().catch(e=>{console.error(e);process.exit(1)});
