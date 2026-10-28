@@ -5,6 +5,9 @@ bundled DuckDB for Parquet queries from local storage, S3 or Azure Blob, and a s
 catalog. It has no dependency on the agent's workspace or operational database.
 The architecture and implementation sequence are in [DESIGN.md](DESIGN.md).
 
+For the Linux Docker/Compose deployment path, see [Docker installation, resource
+limits and upgrades](DOCKER.md).
+
 ## Trusted archive access (Phase 1)
 
 Trusted mode is opt-in so existing manual-layout installations can migrate deliberately. Configure one unique binding per local root or remote bucket/container plus prefix. Never reuse a binding identifier across storage namespaces. In this mode, `layout_file` is forbidden and manifests cannot choose their tenant. Unsigned, incorrectly signed, misplaced and unavailable archives are excluded from the next catalog snapshot. Global listing/resource failures retain the previous snapshot and are reported as refresh failures.

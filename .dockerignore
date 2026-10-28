@@ -1,0 +1,8 @@
+**
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!deploy/
+!deploy/docker/
+!deploy/docker/entrypoint.sh

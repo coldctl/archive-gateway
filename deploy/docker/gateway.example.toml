@@ -1,0 +1,35 @@
+storage = "/archives"
+state_dir = "/var/lib/coldctl-gateway"
+
+[server]
+listen = "0.0.0.0:8080"
+
+[query]
+memory_limit = "512MB"
+threads = 2
+concurrency = 1
+timeout_seconds = 60
+max_result_rows = 1000
+max_export_rows = 100000
+max_export_bytes = 134217728
+export_ttl_seconds = 3600
+
+[trust]
+binding = "production-postgres-archive-1"
+tenant = "acme"
+public_keys = ["REPLACE_WITH_ENROLLED_BASE64_PUBLIC_KEY"]
+
+[oidc]
+issuer = "https://identity.example.com/realms/acme"
+client_id = "coldctl-gateway"
+client_secret_env = "COLDCTL_GATEWAY_OIDC_SECRET"
+redirect_uri = "https://archive.example.com/auth/callback"
+session_seconds = 3600
+
+[[oidc.subjects]]
+subject = "REPLACE_WITH_PROVIDER_SUBJECT_ID"
+admin = false
+[[oidc.subjects.grants]]
+tenant = "acme"
+dataset = "REPLACE_WITH_POLICY_UUID"
+columns = ["id", "created_at", "status"]
