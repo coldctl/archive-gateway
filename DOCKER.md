@@ -130,6 +130,14 @@ Test backups on an isolated host. Do not delete volumes or state during upgrades
 
 ## Acceptance scope
 
+The Agent repository's `scripts/test_docker_e2e.py` provides the coordinated
+deployment trial with a signed PostgreSQL connector, local signed archives and a
+disposable Keycloak realm. Supply this checkout with `--gateway-repo` and preserve
+both baseline images for the backup/rollback assertions. See the Agent's Docker
+acceptance instructions for the complete command. This fixture uses the configured
+2 GiB memory, 2 CPU and 128 PID limits; production load and filesystem quota
+qualification still require the deployment host.
+
 The Docker test uses generated signing enrollment, a synthetic file-mounted bearer
 secret and an empty archive. It verifies non-root/read-only operation, read-only
 archive access, authenticated versus unauthorized API calls, health, durable
