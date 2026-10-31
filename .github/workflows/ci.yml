@@ -9,6 +9,10 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.88.0
       CARGO_BUILD_JOBS: 2
+      # Bundled DuckDB debug symbols exhaust hosted-runner disk during clippy.
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
       AWS_ACCESS_KEY_ID: coldctl_fixture
       AWS_SECRET_ACCESS_KEY: coldctl_fixture_only
       COLDCTL_TEST_S3_ENDPOINT: http://127.0.0.1:19000
