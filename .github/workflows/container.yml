@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish the qualified image and signed provenance to GHCR (main only)
+        description: Publish the qualified image to GHCR and upload signed provenance (main only)
         type: boolean
         default: false
 permissions:
@@ -32,8 +32,6 @@ jobs:
       contents: read
       packages: write
       actions: read
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -52,6 +50,14 @@ jobs:
         run: test "$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --event push --status success --json headSha --jq length)" -gt 0
       - name: Lifecycle acceptance
         run: python3 scripts/test_docker.py coldctl-gateway:test
+      - name: Check release signing key
+        if: inputs.publish
+        env:
+          GATEWAY_RELEASE_SIGNING_KEY: ${{ secrets.GATEWAY_RELEASE_SIGNING_KEY }}
+        run: |
+          test -n "$GATEWAY_RELEASE_SIGNING_KEY"
+          openssl pkey -in <(printf '%s\n' "$GATEWAY_RELEASE_SIGNING_KEY") -text_pub -noout |
+            grep -Fx 'ED25519 Public-Key:'
       - name: Publish tested image
         if: inputs.publish
         id: publish
@@ -64,10 +70,37 @@ jobs:
           docker push "$image"
           digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$image" | cut -d@ -f2)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          echo "ghcr.io/coldctl/archive-gateway@$digest" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661
+      - name: Sign release provenance
         if: inputs.publish
+        env:
+          IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
+          GATEWAY_RELEASE_SIGNING_KEY: ${{ secrets.GATEWAY_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$GATEWAY_RELEASE_SIGNING_KEY"
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          jq -n \
+            --arg image "ghcr.io/coldctl/archive-gateway@$IMAGE_DIGEST" \
+            --arg repository "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --arg commit "$GITHUB_SHA" \
+            --arg ref "$GITHUB_REF" \
+            --arg workflow "$GITHUB_WORKFLOW_REF" \
+            --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
+            '{schema: 1, image: $image, repository: $repository, commit: $commit,
+              ref: $ref, workflow: $workflow, run: $run}' > gateway-provenance.json
+          openssl pkeyutl -sign -rawin -inkey <(printf '%s\n' "$GATEWAY_RELEASE_SIGNING_KEY") \
+            -in gateway-provenance.json -out gateway-provenance.sig
+      - name: Upload signed provenance
+        if: inputs.publish
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          subject-name: ghcr.io/coldctl/archive-gateway
-          subject-digest: ${{ steps.publish.outputs.digest }}
-          push-to-registry: true
+          name: gateway-provenance-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            gateway-provenance.json
+            gateway-provenance.sig
+          if-no-files-found: error
+      - name: Record qualified image
+        if: inputs.publish
+        env:
+          IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
+        run: echo "ghcr.io/coldctl/archive-gateway@$IMAGE_DIGEST" >> "$GITHUB_STEP_SUMMARY"

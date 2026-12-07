@@ -527,7 +527,28 @@ async fn details(
     Extension(p): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Api<Json<Dataset>> {
-    Ok(Json(dataset(&app, &p, &id).await?))
+    let mut d = dataset(&app, &p, &id).await?;
+    if p.grants.is_some() {
+        redact_hidden_keys(&mut d);
+    }
+    Ok(Json(d))
+}
+/// Hive-style object keys (`month=01/part.parquet`) embed partition values. A
+/// restricted principal must not learn values of columns it was not granted
+/// from the key, so such keys are replaced by the opaque object ID.
+fn redact_hidden_keys(d: &mut Dataset) {
+    let granted: std::collections::BTreeSet<_> = d.schema.iter().map(|c| c.name.as_str()).collect();
+    for o in &mut d.objects {
+        let hidden = o
+            .stored
+            .key
+            .split('/')
+            .filter_map(|segment| segment.split_once('='))
+            .any(|(column, _)| !granted.contains(column));
+        if hidden {
+            o.stored.key = format!("object-{}", o.id);
+        }
+    }
 }
 async fn schema(
     State(app): State<Arc<App>>,

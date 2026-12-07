@@ -14,23 +14,41 @@ python3 scripts/test_docker.py coldctl-gateway:r10a-local
 
 The **Docker qualification and publication** workflow builds and tests manually,
 and can publish on `main` with `publish=true` through the `release` environment.
-Configure reviewers and require normal CI success before publication. It pushes
-`ghcr.io/coldctl/archive-gateway:sha-COMMIT` and attaches signed GitHub provenance
-to the image digest. No image is published simply by adding these files; a digest
-whose attestation step failed is not approved for deployment. Configure GHCR package
-visibility separately. Deploy by verified digest, never a mutable `latest` tag:
+Configure reviewers and require normal CI success before publication. Generate a
+dedicated Ed25519 key on a trusted machine:
 
 ```sh
-gh attestation verify oci://ghcr.io/coldctl/archive-gateway@sha256:RELEASE_DIGEST \
-  --repo coldctl/archive-gateway \
-  --signer-workflow coldctl/archive-gateway/.github/workflows/container.yml \
-  --source-ref refs/heads/main --source-digest REVIEWED_COMMIT_SHA
-docker pull ghcr.io/coldctl/archive-gateway@sha256:RELEASE_DIGEST
+umask 077
+openssl genpkey -algorithm ED25519 -out gateway-release.key
+openssl pkey -in gateway-release.key -pubout -out gateway-release.pub
 ```
 
-Authenticate to GHCR for private images. See the official
-[verification options](https://cli.github.com/manual/gh_attestation_verify).
-Local builds have no release attestation.
+Store the private PEM in the `release` environment secret
+`GATEWAY_RELEASE_SIGNING_KEY`. Distribute the public key to deployment operators
+through a trusted channel. Keep the private key out of the repository.
+
+The workflow pushes `ghcr.io/coldctl/archive-gateway:sha-COMMIT` and uploads the
+signed provenance as a private workflow artifact. Retain both artifact files with
+the release records for verification after Actions artifact retention expires.
+Download them from the successful publication run and verify them before pulling
+the reviewed image:
+
+```sh
+set -eu
+openssl pkeyutl -verify -pubin -inkey gateway-release.pub -rawin \
+  -in gateway-provenance.json -sigfile gateway-provenance.sig
+image="ghcr.io/coldctl/archive-gateway@sha256:RELEASE_DIGEST"
+jq -e --arg image "$image" --arg commit REVIEWED_COMMIT_SHA '
+  .schema == 1 and .image == $image and .commit == $commit and
+  .repository == "https://github.com/coldctl/archive-gateway" and
+  .ref == "refs/heads/main" and
+  .workflow == "coldctl/archive-gateway/.github/workflows/container.yml@refs/heads/main"
+' gateway-provenance.json
+docker pull "$image"
+```
+
+Authenticate to GHCR for private images. Deploy by verified digest. Local builds
+have no release provenance.
 
 ## Install and enroll
 
