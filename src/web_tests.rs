@@ -123,6 +123,15 @@ async fn column_grants_cover_schema_search_record_exports_and_originals() {
     let (_, detail) = call(&f, "GET", &format!("/api/datasets/{id}"), None, Some(TOKEN)).await;
     assert_eq!(detail["schema"].as_array().unwrap().len(), 1);
     assert!(!detail.to_string().contains("severity"));
+    // Hive partition values for ungranted columns must not leak through object keys.
+    assert!(!detail.to_string().contains("year="));
+    assert!(!detail.to_string().contains("month="));
+    for o in detail["objects"].as_array().unwrap() {
+        assert_eq!(
+            o["stored"]["key"],
+            format!("object-{}", o["id"].as_str().unwrap())
+        );
+    }
     let (_, data) = call(
         &f,
         "POST",

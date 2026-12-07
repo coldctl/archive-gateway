@@ -6,6 +6,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Mutex};
+use subtle::ConstantTimeEq;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,17 +111,62 @@ fn verify_identity(
     );
     Ok(claims)
 }
+/// Per-login PKCE verifier and nonce. They travel in an HMAC-protected,
+/// HttpOnly cookie instead of a server-side map, so unauthenticated requests to
+/// `/auth/login` cannot exhaust login capacity for everyone else.
 struct Pending {
+    state: String,
     verifier: String,
     nonce: String,
     expires: i64,
+}
+impl Pending {
+    fn payload(&self) -> String {
+        format!(
+            "{}.{}.{}.{}",
+            self.state, self.verifier, self.nonce, self.expires
+        )
+    }
+    fn seal(&self, key: &ring::hmac::Key) -> String {
+        let payload = self.payload();
+        let tag = ring::hmac::sign(key, payload.as_bytes());
+        format!("{payload}.{}", URL_SAFE_NO_PAD.encode(tag.as_ref()))
+    }
+    fn open(key: &ring::hmac::Key, value: &str) -> Result<Self> {
+        let (payload, tag) = value
+            .rsplit_once('.')
+            .ok_or_else(|| anyhow::anyhow!("login state malformed"))?;
+        let tag = URL_SAFE_NO_PAD
+            .decode(tag)
+            .map_err(|_| anyhow::anyhow!("login state malformed"))?;
+        ring::hmac::verify(key, payload.as_bytes(), &tag)
+            .map_err(|_| anyhow::anyhow!("login state not authentic"))?;
+        let mut parts = payload.split('.');
+        let (Some(state), Some(verifier), Some(nonce), Some(expires), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            anyhow::bail!("login state malformed");
+        };
+        Ok(Self {
+            state: state.into(),
+            verifier: verifier.into(),
+            nonce: nonce.into(),
+            expires: expires
+                .parse()
+                .map_err(|_| anyhow::anyhow!("login state malformed"))?,
+        })
+    }
 }
 pub struct Oidc {
     config: OidcConfig,
     discovery: Discovery,
     client: reqwest::Client,
     secret: String,
-    pending: Mutex<HashMap<String, Pending>>,
+    login_key: ring::hmac::Key,
     sessions: Mutex<HashMap<String, Principal>>,
 }
 fn random() -> Result<String> {
@@ -200,7 +246,11 @@ impl Oidc {
             discovery,
             client,
             secret,
-            pending: Mutex::new(HashMap::new()),
+            login_key: ring::hmac::Key::generate(
+                ring::hmac::HMAC_SHA256,
+                &ring::rand::SystemRandom::new(),
+            )
+            .map_err(|_| anyhow::anyhow!("randomness unavailable"))?,
             sessions: Mutex::new(HashMap::new()),
         })
     }
@@ -241,34 +291,25 @@ impl Oidc {
                 &URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
             ),
         ]);
-        let mut pending = self
-            .pending
-            .lock()
-            .map_err(|_| anyhow::anyhow!("login unavailable"))?;
-        let now = chrono::Utc::now().timestamp();
-        pending.retain(|_, p| p.expires > now);
-        ensure!(pending.len() < 1000, "login capacity reached");
-        pending.insert(
-            state.clone(),
-            Pending {
-                verifier,
-                nonce,
-                expires: now + 300,
-            },
-        );
-        Ok((url.into(), self.cookie_header("coldctl_login", &state, 300)))
+        let pending = Pending {
+            state,
+            verifier,
+            nonce,
+            expires: chrono::Utc::now().timestamp() + 300,
+        };
+        Ok((
+            url.into(),
+            self.cookie_header("coldctl_login", &pending.seal(&self.login_key), 300),
+        ))
     }
     pub async fn complete(&self, headers: &HeaderMap, state: &str, code: &str) -> Result<String> {
+        let sealed = cookie(headers, "coldctl_login")
+            .ok_or_else(|| anyhow::anyhow!("login browser mismatch"))?;
+        let pending = Pending::open(&self.login_key, &sealed)?;
         ensure!(
-            cookie(headers, "coldctl_login").as_deref() == Some(state),
+            bool::from(pending.state.as_bytes().ct_eq(state.as_bytes())),
             "login browser mismatch"
         );
-        let pending = self
-            .pending
-            .lock()
-            .map_err(|_| anyhow::anyhow!("login unavailable"))?
-            .remove(state)
-            .ok_or_else(|| anyhow::anyhow!("login expired"))?;
         ensure!(
             pending.expires > chrono::Utc::now().timestamp() && code.len() <= 8192,
             "login expired"
@@ -358,6 +399,34 @@ impl Oidc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn login_state_cookie_is_authenticated_and_tamper_evident() {
+        let rng = ring::rand::SystemRandom::new();
+        let key = ring::hmac::Key::generate(ring::hmac::HMAC_SHA256, &rng).unwrap();
+        let other = ring::hmac::Key::generate(ring::hmac::HMAC_SHA256, &rng).unwrap();
+        let pending = Pending {
+            state: random().unwrap(),
+            verifier: random().unwrap(),
+            nonce: random().unwrap(),
+            expires: 1_700_000_000,
+        };
+        let sealed = pending.seal(&key);
+        let opened = Pending::open(&key, &sealed).unwrap();
+        assert_eq!(opened.state, pending.state);
+        assert_eq!(opened.verifier, pending.verifier);
+        assert_eq!(opened.nonce, pending.nonce);
+        assert_eq!(opened.expires, pending.expires);
+        // A cookie minted by another Gateway process (or restart) is refused.
+        assert!(Pending::open(&other, &sealed).is_err());
+        // Extending the expiry or swapping the verifier breaks the tag.
+        let forged = sealed.replace(".1700000000.", ".9999999999.");
+        assert!(Pending::open(&key, &forged).is_err());
+        let (payload, tag) = sealed.rsplit_once('.').unwrap();
+        let swapped = payload.replacen(&pending.verifier, &random().unwrap(), 1);
+        assert!(Pending::open(&key, &format!("{swapped}.{tag}")).is_err());
+        assert!(Pending::open(&key, "garbage").is_err());
+        assert!(Pending::open(&key, "").is_err());
+    }
     #[test]
     fn rejects_invalid_identity_claims_even_with_a_trusted_signature() {
         // Disposable fixture key, never used by the Gateway or provider at runtime.
