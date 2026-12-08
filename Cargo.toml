@@ -37,3 +37,5 @@ walkdir = "2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+async-trait = "0.1"
+bytes = "1"

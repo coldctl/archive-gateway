@@ -476,6 +476,17 @@ struct Receipt {
     key: String,
     bytes: u64,
     sha256: String,
+    /// Present when the agent's destination reported a version identity (R10b).
+    #[serde(default)]
+    version: Option<String>,
+}
+/// A recorded version must be a plausible provider identifier. `null` is what
+/// S3 reports for unversioned writes and never identifies one immutable version.
+fn version_valid(version: &str) -> bool {
+    !version.is_empty()
+        && version != "null"
+        && version.len() <= 1024
+        && version.bytes().all(|b| b.is_ascii_graphic())
 }
 pub(crate) fn parse_manifest(
     bytes: &[u8],
@@ -510,6 +521,7 @@ pub(crate) fn parse_manifest(
                     .sha256
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && receipt.version.as_deref().is_none_or(version_valid)
                 && keys.insert(receipt.key.clone()),
             "invalid archive object receipt"
         );
@@ -520,9 +532,16 @@ pub(crate) fn parse_manifest(
             provenance: None,
             key: receipt.key,
             size: receipt.bytes,
-            modified: format!("sha256:{}:rows:{}", receipt.sha256, entry.rows),
+            modified: match &receipt.version {
+                Some(version) => format!(
+                    "sha256:{}:rows:{}:version:{version}",
+                    receipt.sha256, entry.rows
+                ),
+                None => format!("sha256:{}:rows:{}", receipt.sha256, entry.rows),
+            },
             sha256: Some(receipt.sha256),
             rows: Some(entry.rows),
+            version: receipt.version,
         });
     }
     ensure!(rows == manifest.rows, "manifest row total mismatch");
@@ -746,11 +765,19 @@ impl ArchiveStorage for RemoteStorage {
                 self.runtime.as_ref().unwrap().block_on(async {
                     tokio::time::timeout(
                         Duration::from_secs(self.config.limits.timeout_seconds),
-                        self.store()?.head(&self.config.key(&object.key)?),
+                        self.store()?.get_opts(
+                            &self.config.key(&object.key)?,
+                            GetOptions {
+                                head: true,
+                                version: object.version.clone(),
+                                ..Default::default()
+                            },
+                        ),
                     )
                     .await
                     .map_err(|_| anyhow!("remote version check timed out"))?
                     .map_err(remote_error)
+                    .map(|response| response.meta)
                 })
             })?;
             if meta.e_tag.as_ref() == Some(&cached.etag) && meta.size == object.size {
@@ -827,14 +854,27 @@ impl ArchiveStorage for RemoteStorage {
                 tokio::time::timeout(
                     Duration::from_secs(self.config.limits.timeout_seconds),
                     async {
+                        // Read the version the agent verified, not whatever is at the key now.
                         let response = self
                             .store()?
-                            .get(&self.config.key(&object.key)?)
+                            .get_opts(
+                                &self.config.key(&object.key)?,
+                                GetOptions {
+                                    version: object.version.clone(),
+                                    ..Default::default()
+                                },
+                            )
                             .await
                             .map_err(remote_error)?;
                         ensure!(
                             response.meta.size == object.size,
                             "remote object size mismatch"
+                        );
+                        ensure!(
+                            object.version.is_none()
+                                || response.meta.version.is_none()
+                                || response.meta.version == object.version,
+                            "remote object version mismatch"
                         );
                         let etag = response.meta.e_tag.clone();
                         let mut stream = response.into_stream();
@@ -913,6 +953,7 @@ pub(crate) mod tests {
             modified: String::new(),
             sha256: Some(format!("{:x}", Sha256::digest(&bytes))),
             rows: Some(1),
+            version: None,
         };
         storage
             .run(|| {
@@ -1107,6 +1148,195 @@ pub(crate) mod tests {
             .put(&config.key(key).unwrap(), bytes.into())
             .await
             .unwrap();
+    }
+    /// In-memory store with S3-like object versioning: every write keeps its own
+    /// version, readable by version even after the key is overwritten.
+    #[derive(Debug, Default)]
+    struct Versioned {
+        inner: object_store::memory::InMemory,
+        versions: Mutex<std::collections::HashMap<(String, String), bytes::Bytes>>,
+        next: AtomicU64,
+    }
+    impl std::fmt::Display for Versioned {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Versioned")
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for Versioned {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            let bytes = bytes::Bytes::from(payload.clone());
+            self.inner.put_opts(location, payload, opts).await?;
+            let version = (self.next.fetch_add(1, Ordering::SeqCst) + 1).to_string();
+            self.versions
+                .lock()
+                .unwrap()
+                .insert((location.to_string(), version.clone()), bytes);
+            Ok(object_store::PutResult {
+                e_tag: Some(format!("etag-{version}")),
+                version: Some(version),
+            })
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let Some(version) = options.version.clone() else {
+                return self.inner.get_opts(location, options).await;
+            };
+            let bytes = self
+                .versions
+                .lock()
+                .unwrap()
+                .get(&(location.to_string(), version.clone()))
+                .cloned()
+                .ok_or_else(|| object_store::Error::NotFound {
+                    path: location.to_string(),
+                    source: "no such version".into(),
+                })?;
+            let size = bytes.len() as u64;
+            let body = if options.head {
+                bytes::Bytes::new()
+            } else {
+                bytes
+            };
+            Ok(object_store::GetResult {
+                payload: object_store::GetResultPayload::Stream(
+                    futures_util::stream::once(async move { Ok(body) }).boxed(),
+                ),
+                meta: object_store::ObjectMeta {
+                    location: location.clone(),
+                    last_modified: Default::default(),
+                    size,
+                    e_tag: Some(format!("etag-{version}")),
+                    version: Some(version),
+                },
+                range: 0..size,
+                attributes: Default::default(),
+            })
+        }
+        async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+            self.inner.delete(location).await
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+        ) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+        ) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+    #[test]
+    fn reads_fetch_the_recorded_version_not_the_current_key() {
+        let mut config = config(true);
+        config.limits.max_object_bytes = 128;
+        config.limits.max_staging_bytes = 128;
+        let storage = RemoteStorage::new(config, &std::env::temp_dir()).unwrap();
+        let store = Arc::new(Versioned::default());
+        *storage.store.lock().unwrap() = Some(store.clone());
+        let job = uuid::Uuid::new_v4();
+        let key = format!("{job}/batch-00000001.parquet");
+        let location = storage.config.key(&key).unwrap();
+        let put = |bytes: &'static [u8]| {
+            storage.runtime.as_ref().unwrap().block_on(async {
+                store
+                    .put(&location, bytes.to_vec().into())
+                    .await
+                    .unwrap()
+                    .version
+                    .unwrap()
+            })
+        };
+        let recorded = put(b"verified archive bytes");
+        let mut object = StoredObject {
+            provenance: None,
+            key: key.clone(),
+            size: 22,
+            modified: String::new(),
+            sha256: Some(format!("{:x}", Sha256::digest(b"verified archive bytes"))),
+            rows: Some(1),
+            version: Some(recorded.clone()),
+        };
+        // Someone overwrites the key after the agent verified and deleted source rows.
+        put(b"replacement content!!!");
+        for _ in 0..2 {
+            // The second read exercises the cache revalidation path.
+            let materialized = storage.materialize(&object).unwrap();
+            assert_eq!(
+                std::fs::read(&materialized.path).unwrap(),
+                b"verified archive bytes"
+            );
+        }
+        // Without the recorded version the replacement is caught, not served.
+        object.version = None;
+        assert!(storage.materialize(&object).is_err());
+        object.version = Some("404".into());
+        assert!(storage.materialize(&object).is_err());
+        // Manifests carry the version; unusable identifiers are refused.
+        let manifest = |version: serde_json::Value| {
+            serde_json::to_vec(&json!({"format_version":2, "job_id":job, "rows":1,
+                "objects":[{"object":{"key":key,"bytes":22,"sha256":"a".repeat(64),"version":version},"rows":1}]}))
+            .unwrap()
+        };
+        let location = format!("{job}/manifest.json");
+        let parsed = parse_manifest(
+            &manifest(json!(recorded)),
+            &location,
+            &storage.config.limits,
+        )
+        .unwrap();
+        assert_eq!(parsed[0].version.as_deref(), Some(recorded.as_str()));
+        assert!(
+            parsed[0]
+                .modified
+                .ends_with(&format!(":version:{recorded}"))
+        );
+        assert!(
+            parse_manifest(&manifest(json!(null)), &location, &storage.config.limits).unwrap()[0]
+                .version
+                .is_none()
+        );
+        for bad in [
+            json!("null"),
+            json!(""),
+            json!("a b"),
+            json!("x".repeat(1025)),
+        ] {
+            assert!(parse_manifest(&manifest(bad), &location, &storage.config.limits).is_err());
+        }
     }
     #[test]
     fn manifest_boundaries_and_configuration_are_fail_closed() {

@@ -16,6 +16,11 @@ pub struct StoredObject {
     pub sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<i64>,
+    /// Provider version identity recorded by the agent at upload (S3 version ID,
+    /// Azure blob version, GCS generation). When present, reads fetch exactly this
+    /// version, never whatever currently sits at the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 /// Owns any temporary file and its disk-budget reservation until the query or
 /// response stream finishes. Local files have no temporary-file lease.
@@ -107,6 +112,7 @@ impl ArchiveStorage for LocalStorage {
                 modified: format!("{:?}", m.modified()?),
                 sha256: None,
                 rows: None,
+                version: None,
             });
         }
         objects.sort_by(|a, b| a.key.cmp(&b.key));
