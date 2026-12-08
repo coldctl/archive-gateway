@@ -1,0 +1,6 @@
+# Reviewed test fixtures, safe to publish:
+#  - tests/oidc-test-private.pem: disposable RSA key used only by a unit test in src/oidc.rs
+#  - AZURE_STORAGE_ACCOUNT_KEY: local Azurite emulator key ("coldctl-azurite-fixture-key-only" in base64)
+57a9411111a8927364f00a80ec8fc272849f0d79:tests/oidc-test-private.pem:private-key:1
+4fde02dbbb88d92c58b56e1cab031fa781d91442:.github/workflows/ci.yml:generic-api-key:15
+4fde02dbbb88d92c58b56e1cab031fa781d91442:README.md:generic-api-key:174

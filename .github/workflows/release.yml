@@ -1,0 +1,159 @@
+name: release
+# Publish a Gateway release from a version tag (v<Cargo.toml version>):
+# Linux x64 and Windows x64 archives, SHA256SUMS with build provenance, and a
+# tested container image on GHCR. Never overwrites an existing release.
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+concurrency:
+  group: gateway-release
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
+          test "$RELEASE_TAG" = "v$version" || { echo "Tag $RELEASE_TAG does not match Cargo.toml version $version" >&2; exit 1; }
+          grep -q "^## v$version\$" CHANGELOG.md || { echo "CHANGELOG.md has no '## v$version' section" >&2; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+  checks:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+  package:
+    needs: [validate, checks]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      RUSTUP_TOOLCHAIN: 1.88.0
+      VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.88.0 --profile minimal --target ${{ matrix.target }}
+      - name: Build
+        shell: bash
+        run: |
+          # Static MSVC runtime keeps the Windows deployment to one executable.
+          if [ "${{ runner.os }}" = Windows ]; then export RUSTFLAGS='-C target-feature=+crt-static'; fi
+          cargo build --release --locked --bin coldctl-archive --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          name="coldctl-archive-$VERSION-${{ matrix.target }}"
+          exe=coldctl-archive; [ "${{ runner.os }}" = Windows ] && exe=coldctl-archive.exe
+          bin="target/${{ matrix.target }}/release/$exe"
+          "$bin" --version | grep -F "$VERSION"
+          mkdir -p "dist/$name"
+          cp "$bin" LICENSE README.md CHANGELOG.md DOCKER.md coldctl.example.toml coldctl.s3.example.toml coldctl.azure.example.toml coldctl.gcs.example.toml "dist/$name/"
+          cd dist
+          if [ "${{ matrix.archive }}" = zip ]; then 7z a -tzip "$name.zip" "$name" >/dev/null; else tar -czf "$name.tar.gz" "$name"; fi
+          rm -rf "$name"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: package-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+  image:
+    needs: [validate, checks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: docker build --platform linux/amd64 --label org.opencontainers.image.source=https://github.com/coldctl/archive-gateway --label org.opencontainers.image.version="$VERSION" --label org.opencontainers.image.revision="$GITHUB_SHA" -t coldctl-gateway:test .
+      - name: Lifecycle acceptance
+        run: python3 scripts/test_docker.py coldctl-gateway:test
+      - name: Push to GHCR
+        id: push
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image=ghcr.io/coldctl/archive-gateway
+          docker tag coldctl-gateway:test "$image:$VERSION"
+          docker push "$image:$VERSION"
+          case "$VERSION" in *-*) ;; *) docker tag coldctl-gateway:test "$image:latest"; docker push "$image:latest" ;; esac
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$image:$VERSION" | cut -d@ -f2)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$image@$digest" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661 # v3
+        with:
+          subject-name: ghcr.io/coldctl/archive-gateway
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+  publish:
+    needs: [validate, package, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+      RELEASE_TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661 # v3
+        with:
+          subject-path: dist/SHA256SUMS
+      - name: Release notes
+        run: |
+          {
+            echo "coldctl Archive Gateway $RELEASE_TAG"
+            echo
+            awk -v v="## v$VERSION" '$0==v{f=1;next} /^## /{f=0} f' CHANGELOG.md
+            echo
+            echo "## Install"
+            echo
+            echo "- Container: \`docker pull ghcr.io/coldctl/archive-gateway:$VERSION\` (see DOCKER.md)."
+            echo "- Linux x64 / Windows x64: download the archive below, then \`coldctl-archive --help\`."
+            echo
+            echo "Verify downloads: \`gh attestation verify SHA256SUMS --repo ${{ github.repository }}\`, then \`sha256sum --ignore-missing -c SHA256SUMS\`."
+          } > notes.md
+          cat notes.md
+      - name: Publish (refuses to overwrite)
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; never overwrite published assets" >&2; exit 1
+          fi
+          gh release create "$RELEASE_TAG" --repo "${{ github.repository }}" --verify-tag \
+            --title "coldctl Archive Gateway $RELEASE_TAG" --notes-file notes.md dist/*
