@@ -1,14 +1,40 @@
-# ColdCTL Archive Gateway
+# coldctl Archive Gateway
 
-An independent Rust project producing `coldctl-archive`: embedded Axum UI/API,
-bundled DuckDB for Parquet queries from local storage, S3 or Azure Blob, and a small bundled SQLite metadata
-catalog. It has no dependency on the agent's workspace or operational database.
-The architecture and implementation sequence are in [DESIGN.md](DESIGN.md).
+**Find and download archived database rows without restoring them.**
 
-For the Linux Docker/Compose deployment path, see [Docker installation, resource
-limits and upgrades](DOCKER.md).
+The Archive Gateway is the self-hosted retrieval side of
+[coldctl](https://github.com/coldctl/coldctl). coldctl moves old rows out of
+PostgreSQL, MySQL and MongoDB into Parquet in your own storage; the Gateway lets
+authorized people browse those archives in a browser: pick a dataset, filter
+typed fields, open a record, and export CSV, JSONL or Parquet. Queries run with
+an embedded DuckDB on your own infrastructure. Nothing is sent to a vendor.
 
-## Trusted archive access (Phase 1)
+- Archives on local disk, Amazon S3, Azure Blob or Google Cloud Storage, each
+  object verified against its recorded SHA-256 before use.
+- Signed manifests: archives from an enrolled agent appear automatically, scoped
+  to the tenant an administrator bound to that storage namespace.
+- OIDC sign-in, tenant and dataset grants, column allowlists on every data
+  path, and an audit log of searches, record views and exports.
+- One binary (`coldctl-archive`) or a non-root container image.
+
+Not included: SQL or BI access, PII masking, legal holds, and search on
+arbitrary nested MongoDB fields.
+
+## Install
+
+```sh
+docker pull ghcr.io/coldctl/archive-gateway:latest
+```
+
+See [DOCKER.md](DOCKER.md) for a Compose deployment with resource limits,
+file-mounted secrets and upgrades. Linux x64 and Windows x64 binaries are on the
+[releases page](https://github.com/coldctl/archive-gateway/releases); verify them
+with `gh attestation verify SHA256SUMS --repo coldctl/archive-gateway`.
+
+The architecture is described in [DESIGN.md](DESIGN.md). Security reports:
+[SECURITY.md](SECURITY.md). License: [Apache-2.0](LICENSE).
+
+## Trusted archive access
 
 Trusted mode is opt-in so existing manual-layout installations can migrate deliberately. Configure one unique binding per local root or remote bucket/container plus prefix. Never reuse a binding identifier across storage namespaces. In this mode, `layout_file` is forbidden and manifests cannot choose their tenant. Unsigned, incorrectly signed, misplaced and unavailable archives are excluded from the next catalog snapshot. Global listing/resource failures retain the previous snapshot and are reported as refresh failures.
 

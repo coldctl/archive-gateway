@@ -1,4 +1,4 @@
-# Docker deployment (R10a)
+# Docker deployment
 
 Deploy one Gateway on a Linux x86-64 Docker host with Compose v2 or later. Its Ubuntu 24.04 runtime
 contains the statically bundled DuckDB/SQLite executable; no Rust toolchain or
@@ -8,8 +8,8 @@ not a shared network filesystem. The Agent is independently deployed and upgrade
 ## Build and verify
 
 ```sh
-docker build --platform linux/amd64 -t coldctl-gateway:r10a-local .
-python3 scripts/test_docker.py coldctl-gateway:r10a-local
+docker build --platform linux/amd64 -t coldctl-gateway:local .
+python3 scripts/test_docker.py coldctl-gateway:local
 ```
 
 The **Docker qualification and publication** workflow builds and tests manually,
@@ -162,11 +162,3 @@ archive access, authenticated versus unauthorized API calls, health, durable
 catalog, and two clean SIGTERM/restart cycles. Keycloak login, real signed archive
 queries, load and version-to-version rollback still need deployment qualification;
 the existing provider/data tests remain in `VERIFICATION.md`.
-
-Local qualification passed on 2026-10-28 with Docker Desktop's Linux engine
-29.9.2 and Compose 5.6.1: the bundled DuckDB release image built; Compose limits,
-health/readiness, file-secret authentication, unauthorized refusal and all lifecycle
-assertions above passed against the final image. Rust formatting and Python/YAML
-syntax checks also passed. The image is retained as `coldctl-gateway:r10a-local`;
-test containers and their disposable state volumes were removed. Publication and
-Linux VM production qualification have not been performed by this local run.

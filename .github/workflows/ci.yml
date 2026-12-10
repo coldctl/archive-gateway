@@ -1,8 +1,20 @@
 name: Gateway
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_call:
 permissions:
   contents: read
 jobs:
+  secrets:
+    # Fails on any credential in the full history except reviewed fixtures (.gitleaksignore).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: docker run --rm -v "$PWD":/repo:ro ghcr.io/gitleaks/gitleaks:v8.24.3 git /repo --log-opts=--all --redact --no-banner
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 90

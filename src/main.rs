@@ -5,7 +5,7 @@ use std::{path::PathBuf, sync::Arc};
 use storage::ArchiveStorage;
 
 #[derive(Parser)]
-#[command(version, about = "Search and retrieve ColdCTL Parquet archives")]
+#[command(version, about = "Search and retrieve coldctl Parquet archives")]
 struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
