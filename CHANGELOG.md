@@ -3,6 +3,13 @@
 User-facing changes in each release. The release workflow copies the matching
 section into the GitHub release notes.
 
+## Unreleased
+
+### New
+
+- Serves SQL Server archives (agent manifest format 5). Their columns are
+  text; binary values appear as upper-case hex.
+
 ## v0.1.0
 
 First public release of the coldctl Archive Gateway: a self-hosted service

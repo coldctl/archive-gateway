@@ -65,8 +65,8 @@ explicitly supplied. Missing statistics mean unknown, never an invented range.
 Remote storage uses one explicitly configured bucket/container and prefix per process.
 Catalog identity is bound to that namespace, excluding rotatable credential references.
 A trusted local layout file assigns tenant/dataset identity; manifest plan fields never
-control access grants or storage destinations. Manifest formats 2, 3 and 4 support SQL
-and BSON envelope archives. Supplied manifests establish content consistency, not
+control access grants or storage destinations. Manifest formats 2, 3, 4 and 5 support SQL
+(PostgreSQL, MySQL, SQL Server) and BSON envelope archives. Supplied manifests establish content consistency, not
 cryptographically authenticated provenance.
 
 Materialized objects own temporary-file and global byte-budget leases. Query plans
