@@ -3,7 +3,7 @@
 User-facing changes in each release. The release workflow copies the matching
 section into the GitHub release notes.
 
-## Unreleased
+## v0.1.1
 
 ### New
 
