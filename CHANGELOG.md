@@ -9,6 +9,8 @@ section into the GitHub release notes.
 
 - Serves SQL Server archives (agent manifest format 5). Their columns are
   text; binary values appear as upper-case hex.
+- Serves Oracle archives (agent manifest format 6). Their columns are text;
+  RAW and BLOB values appear as upper-case hex.
 
 ## v0.1.0
 

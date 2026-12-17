@@ -154,7 +154,7 @@ Key values are resolved on storage access, never saved to TOML/catalog or sent t
 DuckDB/browser. HTTP remains restricted to explicit loopback emulators using
 static environment credentials. Never put credentials or SAS tokens in endpoints.
 
-The gateway discovers completed agent manifests (formats 2–5) under the configured
+The gateway discovers completed agent manifests (formats 2–6) under the configured
 prefix. Unfinished uploads and unlisted Parquet objects are ignored. Unsupported,
 malformed or inconsistent manifests fail refresh atomically, preserving the old
 catalog. Every object used for new metadata, queries, record retrieval, exports or
