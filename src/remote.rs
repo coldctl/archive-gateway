@@ -496,7 +496,7 @@ pub(crate) fn parse_manifest(
     let manifest: Manifest =
         serde_json::from_slice(bytes).map_err(|_| anyhow!("invalid archive manifest"))?;
     ensure!(
-        (2..=5).contains(&manifest.format_version)
+        (2..=6).contains(&manifest.format_version)
             && uuid::Uuid::parse_str(&manifest.job_id).is_ok()
             && relative == format!("{}/manifest.json", manifest.job_id)
             && manifest.rows >= 0
@@ -1352,12 +1352,13 @@ pub(crate) mod tests {
             parse_manifest(&serde_json::to_vec(m).unwrap(), &location, &config.limits)
         };
         assert!(parse(&manifest).is_ok()); // Embedded destinations never affect the configured namespace.
-        // Format 5 (SQL Server text archives) shares the format 2/3 object contract.
-        for version in 2..=5 {
+        // Formats 5 and 6 (SQL Server and Oracle text archives) share the format 2/3
+        // object contract.
+        for version in 2..=6 {
             manifest["format_version"] = json!(version);
             assert!(parse(&manifest).is_ok(), "format {version}");
         }
-        for version in [0, 1, 6] {
+        for version in [0, 1, 7] {
             manifest["format_version"] = json!(version);
             assert!(parse(&manifest).is_err(), "format {version}");
         }
