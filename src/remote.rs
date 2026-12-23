@@ -264,6 +264,12 @@ impl RemoteConfig {
         ensure!(full.len() <= 1024, "remote object key too long");
         ObjectPath::parse(full).map_err(|_| anyhow!("invalid remote object key"))
     }
+    /// A validated object store client for this configuration, with the
+    /// Gateway's timeouts, retries and credential rules. Lets embedding builds
+    /// write to storage of their own (for example audit anchors).
+    pub fn object_store(&self) -> Result<Box<dyn ObjectStore>> {
+        self.build()
+    }
     fn build(&self) -> Result<Box<dyn ObjectStore>> {
         self.validate()?;
         let client = |http| {
