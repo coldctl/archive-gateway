@@ -301,17 +301,18 @@ impl Catalog {
         tracing::info!(datasets = datasets.len(), "catalog refreshed");
         Ok(datasets.len())
     }
-    pub fn audit(
-        &self,
-        user: &str,
-        d: &Dataset,
-        op: &str,
-        fingerprint: &str,
-        rows: usize,
-    ) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn audit_rows(&self) -> i64 {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM audit", [], |r| r.get(0))
+            .unwrap()
+    }
+    pub fn audit_event(&self, e: &crate::audit::AuditEvent) -> Result<()> {
         self.db.lock().map_err(|_| anyhow::anyhow!("catalog unavailable"))?.execute(
             "INSERT INTO audit(user,tenant,dataset,operation,fingerprint,rows) VALUES (?,?,?,?,?,?)",
-            params![user, d.tenant, d.id, op, fingerprint, rows as i64])?;
+            params![e.user, e.tenant, e.dataset, e.operation, e.fingerprint, e.rows as i64])?;
         Ok(())
     }
 }

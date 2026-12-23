@@ -683,6 +683,12 @@ struct Fixture {
     d: Dataset,
 }
 fn fixture() -> Fixture {
+    fixture_with(None, vec![])
+}
+fn fixture_with(
+    audit: Option<Arc<dyn AuditSink>>,
+    sessions: Vec<Arc<dyn crate::auth::SessionProvider>>,
+) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("archive");
     let state = dir.path().join("state");
@@ -722,17 +728,22 @@ fn fixture() -> Fixture {
         exports: export_store::Store::open(&config.state_dir).unwrap(),
         config,
         storage,
+        audit: audit.unwrap_or_else(|| catalog.clone()),
         catalog,
-        auth: Auth::testing(
-            TOKEN,
-            Principal {
-                name: "tester".into(),
-                tenants: vec!["demo".into()],
-                admin: false,
-                grants: None,
-                expires_at: None,
-            },
-        ),
+        auth: {
+            let mut auth = Auth::testing(
+                TOKEN,
+                Principal {
+                    name: "tester".into(),
+                    tenants: vec!["demo".into()],
+                    admin: false,
+                    grants: None,
+                    expires_at: None,
+                },
+            );
+            auth.sessions = sessions;
+            auth
+        },
         workers: Arc::new(tokio::sync::Semaphore::new(2)),
         jobs: Mutex::new(HashMap::new()),
         tickets: Mutex::new(HashMap::new()),
@@ -1443,4 +1454,185 @@ fn interrupted_exports_are_visible_and_only_owned_files_are_cleaned() {
     std::fs::write(dir.join("operator-note.txt"), "keep").unwrap();
     assert!(f.app.exports.cleanup(&job).is_err());
     assert!(dir.join("operator-note.txt").exists());
+}
+
+struct RecordingSink(Mutex<Vec<crate::audit::AuditEvent>>, bool);
+impl AuditSink for RecordingSink {
+    fn record(&self, event: &crate::audit::AuditEvent) -> anyhow::Result<()> {
+        anyhow::ensure!(self.1, "audit store unavailable");
+        self.0.lock().unwrap().push(event.clone());
+        Ok(())
+    }
+}
+#[tokio::test]
+async fn extension_audit_sink_records_access_and_failure_refuses_data() {
+    let sink = Arc::new(RecordingSink(Mutex::new(vec![]), true));
+    let f = fixture_with(Some(sink.clone()), vec![]);
+    let uri = format!("/api/datasets/{}/search", f.d.id);
+    let (status, body) = call(&f, "POST", &uri, Some(json!({"limit":2})), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let events = sink.0.lock().unwrap().clone();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].operation, "SEARCH");
+    assert_eq!(events[0].user, "tester");
+    assert_eq!(events[0].dataset, f.d.id);
+    assert_eq!(events[0].tenant, f.d.tenant);
+    assert_eq!(
+        events[0].rows,
+        body["records"].as_array().unwrap().len() as u64
+    );
+    // The built-in table is not written when an extension sink replaces it.
+    assert_eq!(f.app.catalog.audit_rows(), 0);
+
+    let failing = fixture_with(
+        Some(Arc::new(RecordingSink(Mutex::new(vec![]), false))),
+        vec![],
+    );
+    let uri = format!("/api/datasets/{}/search", failing.d.id);
+    let (status, body) = call(
+        &failing,
+        "POST",
+        &uri,
+        Some(json!({"limit":2})),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(body.get("records").is_none());
+}
+
+struct CookieSessions;
+impl crate::auth::SessionProvider for CookieSessions {
+    fn authenticate(&self, headers: &HeaderMap) -> Option<Principal> {
+        (crate::oidc::cookie(headers, "ext_session")? == "valid").then(|| Principal {
+            name: "saml:alice".into(),
+            tenants: vec!["demo".into()],
+            admin: false,
+            grants: None,
+            expires_at: None,
+        })
+    }
+    fn same_origin(&self, headers: &HeaderMap) -> bool {
+        headers.get("origin").and_then(|o| o.to_str().ok()) == Some("https://archive.test")
+    }
+    fn logout(&self, _headers: &HeaderMap) {}
+    fn clear_cookies(&self) -> Vec<String> {
+        vec!["ext_session=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax".into()]
+    }
+    fn login_path(&self) -> String {
+        "/auth/ext/login".into()
+    }
+}
+async fn call_cookie(
+    f: &Fixture,
+    method: &str,
+    uri: &str,
+    cookie: &str,
+    origin: Option<&str>,
+) -> StatusCode {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("cookie", cookie)
+        .header("content-type", "application/json");
+    if let Some(origin) = origin {
+        builder = builder.header("origin", origin);
+    }
+    router(f.app.clone())
+        .oneshot(
+            builder
+                .body(Body::from(json!({"limit":1}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+}
+#[tokio::test]
+async fn extension_sessions_authenticate_and_require_same_origin_for_writes() {
+    let f = fixture_with(None, vec![Arc::new(CookieSessions)]);
+    let search = format!("/api/datasets/{}/search", f.d.id);
+    assert_eq!(
+        call_cookie(&f, "GET", "/api/datasets", "ext_session=valid", None).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call_cookie(&f, "GET", "/api/datasets", "ext_session=forged", None).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call_cookie(&f, "POST", &search, "ext_session=valid", None).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call_cookie(
+            &f,
+            "POST",
+            &search,
+            "ext_session=valid",
+            Some("https://evil.test")
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call_cookie(
+            &f,
+            "POST",
+            &search,
+            "ext_session=valid",
+            Some("https://archive.test")
+        )
+        .await,
+        StatusCode::OK
+    );
+    // Logout clears the extension cookie and is refused cross-origin.
+    assert_eq!(
+        call_cookie(
+            &f,
+            "POST",
+            "/auth/logout",
+            "ext_session=valid",
+            Some("https://evil.test")
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    let response = router(f.app.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/logout")
+                .header("cookie", "ext_session=valid")
+                .header("origin", "https://archive.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|c| c.to_str().unwrap().starts_with("ext_session=;"))
+    );
+    let (status, _) = call(&f, "GET", "/auth/session", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let login = router(f.app.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/auth/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.headers()[header::LOCATION], "/auth/ext/login");
+    // Without any browser sign-in configured, logout does not exist.
+    assert_eq!(
+        call(&fixture(), "POST", "/auth/logout", None, None).await.0,
+        StatusCode::NOT_FOUND
+    );
 }
