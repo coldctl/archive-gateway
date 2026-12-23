@@ -66,15 +66,40 @@ impl Principal {
         self.tenants.iter().any(|t| t == tenant)
     }
 }
+/// A cookie-based browser session source other than the built-in OIDC one,
+/// such as SAML. Providers are consulted only for requests without an
+/// `Authorization` header. Because their credential is a cookie, the Gateway
+/// refuses state-changing requests unless `same_origin` accepts them.
+pub trait SessionProvider: Send + Sync {
+    /// The principal for a valid, unexpired session cookie in `headers`.
+    fn authenticate(&self, headers: &HeaderMap) -> Option<Principal>;
+    /// Whether `headers` show the request came from the Gateway's own origin.
+    fn same_origin(&self, headers: &HeaderMap) -> bool;
+    /// End the session identified by `headers`, if any.
+    fn logout(&self, headers: &HeaderMap);
+    /// `Set-Cookie` values that clear this provider's session cookies.
+    fn clear_cookies(&self) -> Vec<String>;
+    /// Same-origin path that starts sign-in. `/auth/login` redirects here
+    /// when OIDC is not configured.
+    fn login_path(&self) -> String;
+}
 pub struct Auth {
     users: Vec<([u8; 32], Principal)>,
     pub oidc: Option<crate::oidc::Oidc>,
+    pub sessions: Vec<std::sync::Arc<dyn SessionProvider>>,
+}
+/// How a request was authenticated.
+pub enum Credential {
+    Bearer,
+    Oidc,
+    Session(std::sync::Arc<dyn SessionProvider>),
 }
 impl Auth {
     #[cfg(test)]
     pub fn testing(token: &str, p: Principal) -> Self {
         Self {
             oidc: None,
+            sessions: vec![],
             users: vec![(Sha256::digest(token.as_bytes()).into(), p)],
         }
     }
@@ -110,17 +135,27 @@ impl Auth {
         Ok(Self {
             users: entries,
             oidc: None,
+            sessions: vec![],
         })
     }
     pub async fn configured(config: &crate::config::Config) -> Result<Self> {
+        Self::configured_with(config, false).await
+    }
+    /// Like [`Auth::configured`], but allows no static users when an extension
+    /// supplies browser sessions (`extension_sessions`).
+    pub async fn configured_with(
+        config: &crate::config::Config,
+        extension_sessions: bool,
+    ) -> Result<Self> {
         ensure!(
             config.users.iter().all(|u| !u.name.starts_with("oidc:")),
             "oidc: is reserved for identity-provider subjects"
         );
-        let mut auth = if config.users.is_empty() && config.oidc.is_some() {
+        let mut auth = if config.users.is_empty() && (config.oidc.is_some() || extension_sessions) {
             Self {
                 users: vec![],
                 oidc: None,
+                sessions: vec![],
             }
         } else {
             Self::new(&config.users)?
@@ -131,8 +166,21 @@ impl Auth {
         Ok(auth)
     }
     pub fn authenticate(&self, headers: &HeaderMap) -> Option<Principal> {
+        self.credential(headers).map(|(p, _)| p)
+    }
+    /// Whether any browser sign-in (OIDC or an extension provider) is configured.
+    pub fn browser_sign_in(&self) -> bool {
+        self.oidc.is_some() || !self.sessions.is_empty()
+    }
+    pub fn credential(&self, headers: &HeaderMap) -> Option<(Principal, Credential)> {
         if !headers.contains_key("authorization") {
-            return self.oidc.as_ref()?.authenticate(headers);
+            if let Some(p) = self.oidc.as_ref().and_then(|o| o.authenticate(headers)) {
+                return Some((p, Credential::Oidc));
+            }
+            return self.sessions.iter().find_map(|s| {
+                s.authenticate(headers)
+                    .map(|p| (p, Credential::Session(s.clone())))
+            });
         }
         let token = headers
             .get("authorization")?
@@ -143,6 +191,6 @@ impl Auth {
         self.users
             .iter()
             .find(|(d, _)| bool::from(d.ct_eq(&hash)))
-            .map(|(_, p)| p.clone())
+            .map(|(_, p)| (p.clone(), Credential::Bearer))
     }
 }

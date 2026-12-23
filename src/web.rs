@@ -1,7 +1,8 @@
 #[path = "export_store.rs"]
 mod export_store;
 use crate::{
-    auth::{Auth, Principal},
+    audit::AuditSink,
+    auth::{Auth, Credential, Principal},
     catalog::{Catalog, Dataset},
     config::Config,
     query::{self, Search},
@@ -31,6 +32,7 @@ pub struct App {
     pub storage: Arc<dyn ArchiveStorage>,
     pub catalog: Arc<Catalog>,
     pub auth: Auth,
+    pub audit: Arc<dyn AuditSink>,
     pub workers: Arc<tokio::sync::Semaphore>,
     jobs: Mutex<HashMap<String, Job>>,
     exports: export_store::Store,
@@ -128,25 +130,22 @@ async fn dataset(app: &App, p: &Principal, id: &str) -> Api<Dataset> {
         .ok_or(ApiError(StatusCode::NOT_FOUND, "dataset not found"))
 }
 async fn authenticate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    if app
-        .auth
-        .oidc
-        .as_ref()
-        .and_then(|o| o.authenticate(request.headers()))
-        .is_some()
-        && !request.headers().contains_key("authorization")
-        && request.method() != axum::http::Method::GET
-        && !app
+    let Some((p, credential)) = app.auth.credential(request.headers()) else {
+        return ApiError(StatusCode::UNAUTHORIZED, "bearer credential required").into_response();
+    };
+    // Cookie sessions must come from the Gateway's own origin for anything but GET.
+    let origin_ok = match &credential {
+        Credential::Bearer => true,
+        Credential::Oidc => app
             .auth
             .oidc
             .as_ref()
-            .is_some_and(|o| o.same_origin(request.headers()))
-    {
+            .is_some_and(|o| o.same_origin(request.headers())),
+        Credential::Session(s) => s.same_origin(request.headers()),
+    };
+    if request.method() != axum::http::Method::GET && !origin_ok {
         return ApiError(StatusCode::FORBIDDEN, "same-origin request required").into_response();
     }
-    let Some(p) = app.auth.authenticate(request.headers()) else {
-        return ApiError(StatusCode::UNAUTHORIZED, "bearer credential required").into_response();
-    };
     let mut request = request;
     request.extensions_mut().insert(p);
     let mut response = next.run(request).await;
@@ -155,8 +154,29 @@ async fn authenticate(State(app): State<Arc<App>>, request: Request, next: Next)
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     response
 }
+/// Routes and services added by a build that embeds the Gateway (for example
+/// an enterprise build). The open-source binary uses `Extensions::default()`.
+#[derive(Default)]
+pub struct Extensions {
+    /// Replaces the catalog `audit` table as the audit record.
+    pub audit: Option<Arc<dyn AuditSink>>,
+    /// Extra browser session sources, consulted after OIDC.
+    pub sessions: Vec<Arc<dyn crate::auth::SessionProvider>>,
+    /// Routes that require an authenticated principal (bearer or session).
+    pub api_routes: Router<Arc<App>>,
+    /// Routes reachable without authentication, such as SAML endpoints.
+    pub public_routes: Router<Arc<App>>,
+}
 pub fn router(app: Arc<App>) -> Router {
+    router_with(app, Router::new(), Router::new())
+}
+pub fn router_with(
+    app: Arc<App>,
+    api_routes: Router<Arc<App>>,
+    public_routes: Router<Arc<App>>,
+) -> Router {
     let api = Router::new()
+        .merge(api_routes)
         .route("/metrics", get(metrics))
         .route("/api/admin/monitoring/failures", get(monitoring_failures))
         .route("/api/datasets", get(datasets))
@@ -175,6 +195,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/admin/catalog/refresh", post(refresh))
         .route_layer(middleware::from_fn_with_state(app.clone(), authenticate));
     Router::new().merge(api)
+        .merge(public_routes)
         .route("/auth/login", get(login))
         .route("/auth/callback", get(login_callback))
         .route("/auth/session", get(login_session))
@@ -196,7 +217,23 @@ pub async fn serve(
     storage: Arc<dyn ArchiveStorage>,
     catalog: Arc<Catalog>,
 ) -> Result<()> {
-    let auth = Auth::configured(&config).await?;
+    serve_with(config, storage, catalog, Extensions::default()).await
+}
+pub async fn serve_with(
+    config: Config,
+    storage: Arc<dyn ArchiveStorage>,
+    catalog: Arc<Catalog>,
+    extensions: Extensions,
+) -> Result<()> {
+    let Extensions {
+        audit,
+        sessions,
+        api_routes,
+        public_routes,
+    } = extensions;
+    let mut auth = Auth::configured_with(&config, !sessions.is_empty()).await?;
+    auth.sessions = sessions;
+    let audit: Arc<dyn AuditSink> = audit.unwrap_or_else(|| catalog.clone());
     if config.trust.is_some() {
         let storage = storage.clone();
         let catalog = catalog.clone();
@@ -247,6 +284,7 @@ pub async fn serve(
         storage,
         catalog,
         auth,
+        audit,
         workers,
         jobs: Mutex::new(recovered_jobs),
         exports,
@@ -309,7 +347,7 @@ pub async fn serve(
     });
     let listener = tokio::net::TcpListener::bind(&address).await?;
     tracing::info!(listen = %address, "archive gateway listening");
-    axum::serve(listener, router(app))
+    axum::serve(listener, router_with(app, api_routes, public_routes))
         .with_graceful_shutdown(async {
             #[cfg(unix)]
             {
@@ -329,11 +367,21 @@ pub async fn serve(
 }
 
 async fn login(State(app): State<Arc<App>>) -> Api<Response> {
-    let oidc = app
-        .auth
-        .oidc
-        .as_ref()
-        .ok_or(ApiError(StatusCode::NOT_FOUND, "SSO is not configured"))?;
+    let Some(oidc) = app.auth.oidc.as_ref() else {
+        let provider = app
+            .auth
+            .sessions
+            .first()
+            .ok_or(ApiError(StatusCode::NOT_FOUND, "SSO is not configured"))?;
+        let path = provider.login_path();
+        if !path.starts_with('/') || path.starts_with("//") {
+            return Err(ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "login unavailable",
+            ));
+        }
+        return Ok(axum::response::Redirect::to(&path).into_response());
+    };
     let (location, cookie) = oidc
         .start()
         .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "login unavailable"))?;
@@ -382,38 +430,63 @@ async fn login_callback(
     Ok(response)
 }
 async fn login_session(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    let mut response = Json(serde_json::json!({"enabled":app.auth.oidc.is_some(),"authenticated":app.auth.oidc.as_ref().and_then(|o|o.authenticate(&headers)).is_some()})).into_response();
+    let authenticated =
+        !headers.contains_key("authorization") && app.auth.credential(&headers).is_some();
+    let mut response = Json(serde_json::json!({"enabled":app.auth.browser_sign_in(),"oidc":app.auth.oidc.is_some(),"authenticated":authenticated})).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     response
 }
 async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Api<Response> {
-    let oidc = app
-        .auth
-        .oidc
-        .as_ref()
-        .ok_or(ApiError(StatusCode::NOT_FOUND, "SSO is not configured"))?;
-    if !oidc.same_origin(&headers) {
+    if !app.auth.browser_sign_in() {
+        return Err(ApiError(StatusCode::NOT_FOUND, "SSO is not configured"));
+    }
+    let session = if headers.contains_key("authorization") {
+        None
+    } else {
+        app.auth.credential(&headers)
+    };
+    let origin_ok = match &session {
+        Some((_, Credential::Session(s))) => s.same_origin(&headers),
+        _ => match &app.auth.oidc {
+            Some(o) => o.same_origin(&headers),
+            None => app.auth.sessions.iter().any(|s| s.same_origin(&headers)),
+        },
+    };
+    if !origin_ok {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
             "same-origin request required",
         ));
     }
-    if let Some(p) = oidc.authenticate(&headers) {
+    if let Some((p, _)) = &session {
         app.tickets
             .lock()
             .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "logout unavailable"))?
             .retain(|_, (_, owner, _)| owner.name != p.name);
     }
-    oidc.logout(&headers);
     let mut response = StatusCode::NO_CONTENT.into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        oidc.cookie_header("coldctl_session", "", 0)
-            .parse()
-            .unwrap(),
-    );
+    if let Some(oidc) = &app.auth.oidc {
+        oidc.logout(&headers);
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            oidc.cookie_header("coldctl_session", "", 0)
+                .parse()
+                .unwrap(),
+        );
+    }
+    for provider in &app.auth.sessions {
+        provider.logout(&headers);
+        for cookie in provider.clear_cookies() {
+            response.headers_mut().append(
+                header::SET_COOKIE,
+                cookie.parse().map_err(|_| {
+                    ApiError(StatusCode::INTERNAL_SERVER_ERROR, "logout unavailable")
+                })?,
+            );
+        }
+    }
     Ok(response)
 }
 async fn download_ticket(
@@ -588,14 +661,14 @@ async fn search(
     )
     .await
     .map_err(bad)?;
-    app.catalog
-        .audit(
+    app.audit
+        .record(&crate::audit::AuditEvent::new(
             &p.name,
             &d,
             "SEARCH",
             &result.fingerprint,
             result.records.len(),
-        )
+        ))
         .map_err(internal)?;
     tracing::info!(
         duration_ms = started.elapsed().as_millis(),
@@ -635,8 +708,14 @@ async fn record(
         .into_iter()
         .next()
         .ok_or(ApiError(StatusCode::NOT_FOUND, "record not found"))?;
-    app.catalog
-        .audit(&p.name, &d, "RECORD_VIEW", &result.fingerprint, 1)
+    app.audit
+        .record(&crate::audit::AuditEvent::new(
+            &p.name,
+            &d,
+            "RECORD_VIEW",
+            &result.fingerprint,
+            1,
+        ))
         .map_err(internal)?;
     if let Some(document) = record.document {
         Ok(Json(
@@ -804,8 +883,14 @@ async fn create_export(
         snapshot: Some(plan.snapshot.clone()),
         file: None,
     };
-    app.catalog
-        .audit(&p.name, &d, "EXPORT_CREATED", &plan.fingerprint, 0)
+    app.audit
+        .record(&crate::audit::AuditEvent::new(
+            &p.name,
+            &d,
+            "EXPORT_CREATED",
+            &plan.fingerprint,
+            0,
+        ))
         .map_err(internal)?;
     {
         let mut jobs = app
@@ -1005,8 +1090,14 @@ async fn export_download(
         .await
         .map_err(|e| internal(e.into()))?;
     let d = dataset(&app, &p, &j.dataset_id).await?;
-    app.catalog
-        .audit(&p.name, &d, "EXPORT_DOWNLOADED", &j.id, 0)
+    app.audit
+        .record(&crate::audit::AuditEvent::new(
+            &p.name,
+            &d,
+            "EXPORT_DOWNLOADED",
+            &j.id,
+            0,
+        ))
         .map_err(internal)?;
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let size = file.metadata().await.map_err(|e| internal(e.into()))?.len();
@@ -1148,8 +1239,14 @@ async fn archive_download(
             ));
         }
     }
-    app.catalog
-        .audit(&p.name, &d, "ARCHIVE_DOWNLOADED", &object, 0)
+    app.audit
+        .record(&crate::audit::AuditEvent::new(
+            &p.name,
+            &d,
+            "ARCHIVE_DOWNLOADED",
+            &object,
+            0,
+        ))
         .map_err(internal)?;
     stream_owned(
         file,
